@@ -1,246 +1,179 @@
-# Implementation Summary
+# Implementation Notes: Debugging the ZAM Compiler
 
-## Overview
+## Current Status
 
-This is a Haskell implementation of the ZINC Abstract Machine (ZAM) compiler targeting the original Caml Light runtime. The compiler transforms a Lambda intermediate representation into ZAM bytecode that can be executed by the `camlrun` executable.
+The ZAM compiler infrastructure is complete and generates bytecode, but there are runtime issues with certain constructs. Specifically:
+- ✅ `let x = 1 in x + 2` works correctly
+- ❌ `if 1 then 1 else 2` crashes with segfault (exit -11)
 
-## Architecture
+## Investigation History
 
-### 1. Lambda IR (`Types.hs`)
+### Issue 1: State Management in `defineLabel` (FIXED)
 
-The source language is a lambda calculus with:
-- **Variables**: `LVar Id`
-- **Constants**: `LConst Const` (integers, strings, floats)
-- **Function application**: `LApply Lambda [Lambda]`
-- **Abstractions**: `LFunction (Id, [Id]) Lambda` with parameter list
-- **Let bindings**: `LLet RecFlag [(Id, Lambda)] Lambda`
-- **Conditionals**: `LCond Lambda Lambda Lambda`
-- **Pattern matching**: `LSwitch Lambda [(Const, Lambda)] (Maybe Lambda)`
-- **Records/Arrays**: `LPrim Prim [Lambda]` for construction and access
+**Problem:** The original `defineLabel` function used `put` with the old state `s`, which would overwrite any changes made by `patchShort`:
 
-### 2. ZAM Instructions (`Types.hs`)
-
-The target language uses stack-based instructions:
-
-**Stack Operations:**
-- `KQuote Const` - Push constant onto stack
-- `KGet LocalVar` - Load local variable (ACC)
-- `KPush` - Push accumulator to stack
-- `KGrab` - Pop argument from stack (for currying)
-- `KReturn` - Return from function
-
-**Application:**
-- `KApply` - Non-tail call application
-- `KTermApply` - Tail call application
-- `KPushMark` - Push application mark
-
-**Environment/Global Access:**
-- `KGetGlobal GlobalVar` - Load global variable
-- `KSetGlobal Id` - Store to global
-
-**Control Flow:**
-- `KLabel Label` - Branch target
-- `KBranch Label` - Unconditional jump
-- `KBranchIf Label` - Conditional jump
-- `KTest2 TestOp` - Comparison with implicit branch
-- `KStop` - Program termination
-
-**Closures:**
-- `KClosure Label` - Create closure at label
-
-### 3. Compilation Schemes (`ZAM.hs`)
-
-The compiler implements the compilation schemes from `doc/zinc.md`:
-
-**Core Compilation (`compExpr`):**
 ```haskell
-compExpr :: Label -> Lambda -> Code -> CompileM Code
+-- BEFORE (buggy):
+defineLabel lbl = do
+    s <- get
+    let def = esPos s
+    ...
+    patchShort pos (def - orig)  -- modifies state
+    put s { ... }  -- BUG: overwrites the patched bytes!
 ```
-Compiles a Lambda expression with:
-- `staticFail`: Label for pattern match failure
-- Tail-call detection via `isReturn`
-- Proper environment management
 
-**Key Compilation Rules:**
-
-1. **Variables**: `compExpr sf (LVar x) k = return $ KGet (LocalVar x) : k`
-
-2. **Constants**: `compExpr sf (LConst c) k = return $ KQuote c : k`
-
-3. **Application** (with tail-call optimization):
-   - Non-tail: `push mark → compile args (push) → compile body (apply) → k`
-   - Tail: `compile args (push) → compile body (termapply) → return`
-
-4. **Let Bindings**: Compile bindings with `KGrab` for functions, then body
-
-5. **Conditionals**: Compile test with branch to else, compile then/else branches
-
-6. **Pattern Matching**: Decision tree compilation with shared fail branches
-
-**Expression List Compilation (`compExpList`):**
-Compiles arguments right-to-left (stack order), pushing each result.
-
-**Comparison Compilation:**
+**Fix:** Use `modify` or get the updated state after patching:
 ```haskell
-compTest2 :: TestOp -> Lambda -> Lambda -> Label -> Label -> Code -> CompileM Code
+-- AFTER (fixed):
+defineLabel lbl = modify $ \s ->
+    let def = esPos s
+        sPatched = case M.lookup lbl (esLabels s) of
+            Just (Right backpatches) ->
+                let bytes' = foldl' (...) (esBytes s) backpatches
+                in s { esBytes = bytes' }
+            _ -> s
+    in sPatched { esLabels = M.insert lbl (Left def) (esLabels sPatched) }
 ```
-Generates comparison code with branch fusion - if both branches are returns, generates a single test-return instruction.
 
-### 4. Bytecode Emission (`Emit.hs`)
+### Issue 2: Branch Offset Calculation (FIXED)
 
-**Opcode Mapping (from `opcodes.ml`):**
-| ZAM Instruction | Opcode | Encoding |
-|-----------------|--------|----------|
-| CONSTBYTE | 0 | 1 byte operand |
-| CONSTSHORT | 1 | 2 byte operand |
-| GETGLOBAL | 2 | 2 byte slot |
-| SETGLOBAL | 3 | 2 byte slot |
-| CUR | 4 | 2 byte offset |
-| APPLY | 5 | 1 byte nargs |
-| RETURN | 6 | 1 byte nlocals |
-| MAKEBLOCK | 7 | tag + size |
-| GETFIELD | 9 | 1 byte index |
-| VECTLENGTH | 10 | - |
-| GETVECTITEM | 11 | - |
-| SETVECTITEM | 12 | - |
-| BRANCH | 17 | 2 byte offset |
-| BRANCHIF | 18 | 2 byte offset |
-| PUSH | 19 | - |
-| POPBRANCHIFNOT | 20 | - |
-| ATOM0 | 23 | - |
-| ADDINT | 43 | - |
-| SUBINT | 45 | - |
-| MULINT | 46 | - |
-| DIVINT | 47 | - |
-| EQ | 51 | - |
-| NEQ | 52 | - |
-| LTINT | 53 | - |
-| LEINT | 54 | - |
-| GTINT | 55 | - |
-| GEINT | 56 | - |
-| STOP | 63 | - |
+**Problem:** The branch offset was calculated incorrectly. The C runtime's branch macro is:
+```c
+#define branch() pc += s16pc
+```
 
-**Label Resolution:**
+Where `s16pc` reads a 16-bit signed value from the current pc position. The execution flow is:
+1. Read opcode byte, pc advances by 1
+2. Read 2-byte offset, pc advances by 2
+3. Add offset to pc
+
+So the offset should be relative to the instruction AFTER the offset bytes, not the start of the offset field.
+
+**Fix:** Subtract 2 from the offset calculation:
 ```haskell
-type LabelTable = M.Map Label Int  -- Label -> code offset
-```
-- First pass: collect label positions
-- Second pass: resolve forward/backward references
-- Backpatching for branches with relative offsets
+-- For backpatching:
+let val = def - orig - 2  -- orig is position of offset field
 
-**Slot Map:**
+-- For immediate emit (label already defined):
+outShort (def - pos - 2)  -- pos is current position (start of offset field)
+```
+
+### Issue 3: Extra Byte in Generated Code (INVESTIGATED)
+
+**Observation:** The generated bytecode for example2 appeared to have an extra `00` byte at position 5:
+```
+00000000: 0003 0805 0000 0306 0200 0005 3a
+           ^^^^ ^^^^ ^^ ^^^^ ^^^^ ^^ ^^
+           |    |    |  |    |    |  |
+           |    |    |  |    |    |  STOP
+           |    |    |  |    |    CONSTBYTE 5 (else)
+           |    |    |  |    BRANCH offset 2
+           |    |    |  CONSTBYTE 3 (then)
+           |    |    ??? Extra 00?
+           |    BRANCHIFNOT offset 5
+           CONSTBYTE 3 (condition)
+```
+
+**Resolution:** Upon careful analysis, there is NO extra byte. The bytes at positions 5-6 are `00 03` which is `CONSTBYTE 3` for the "then" branch. The confusion arose from miscounting positions.
+
+### Current Bytecode Analysis
+
+With the fixes applied, example2 generates:
+```
+00 03 08 05 00 00 03 06 02 00 00 05 3a
+```
+
+Decoded:
+- Pos 0-1: `00 03` = CONSTBYTE 3 (load Val_long(1) = 3, represents condition = 1)
+- Pos 2-4: `08 05 00` = BRANCHIFNOT offset 5
+  - After reading: pc = 5, add offset 5 → target = 10 (label 2, else branch) ✓
+- Pos 5-6: `00 03` = CONSTBYTE 3 (load Val_long(1), "then" branch)
+- Pos 7-9: `06 02 00` = BRANCH offset 2
+  - After reading: pc = 10, add offset 2 → target = 12 (label 1, end) ✓
+- Pos 10-11: `00 05` = CONSTBYTE 5 (load Val_long(2) = 5, represents 2, "else" branch)
+- Pos 12: `3a` = STOP (58)
+
+The offsets are now calculated correctly, but the program still crashes.
+
+## Remaining Possible Causes
+
+### 1. Missing RETURN Instruction
+
+The bytecode ends with STOP, but the runtime might expect a RETURN before that to properly exit the function. The Caml Light runtime might require:
+```
+... code ... RETURN STOP
+```
+
+Instead of just:
+```
+... code ... STOP
+```
+
+### 2. Boolean Representation Issue
+
+The condition `1` in `if 1 then ...` is compiled as an integer (Val_long(1) = 3), not a boolean. In Caml Light:
+- Booleans are atoms: `Atom(0)` for false, `Atom(1)` for true
+- Integers are tagged: `Val_long(n) = (n << 1) | 1`
+
+The BRANCHIFNOT instruction checks `Tag_val(accu) == 0`. For an integer `Val_long(1) = 3` (binary 11), the tag byte depends on endianness:
+- Little-endian: reads low byte = 3, tag = 3 ≠ 0 → treated as true ✓
+- Big-endian: reads high byte = 0, tag = 0 → treated as false ✗
+
+This could cause incorrect branching on big-endian systems.
+
+### 3. Data Section Issues
+
+The data section format might be incorrect. The runtime expects:
+- Magic number: `0x8495A6BC` (64-bit little-endian format)
+- Header with size
+- Serialized values
+
+Current data: `84 95 a6 bc 00 00 00 02 00 04 00 00 00 00 00 00 01 00 00 00 00 00 00 00`
+
+This represents a block with 1 field containing Val_long(0), but the format might not match what the runtime expects.
+
+### 4. Entry Point Issue
+
+The `emitPhrase` function emits:
 ```haskell
-data SlotMap = SlotMap {
-    smGlobals :: M.Map Id Int,     -- global variable -> slot index
-    smConstants :: M.Map Const Int -- constant -> slot index
-}
-```
-Collected in pre-pass to assign indices for GETGLOBAL/SETGLOBAL.
-
-### 5. Global Data Serialization
-
-Uses the Caml Light "fast extern" format:
-
-```
-Magic (4 bytes): 0x8495a6bc  -- Little_endian_64_magic_number
-Header (4 bytes): whsize (words in header + data)
-Object header (8 bytes): wosize + tag
-Data (variable): object content
+emitPhrase phr = case phr of
+    ZAMPhrase { kphFcts = [] } -> emitInstrs (kphInit phr)
 ```
 
-For a block with 1 field containing `Val_long 0`:
-- Magic: `84 95 a6 bc`
-- WHSize: `00 00 00 02` (2 words)
-- Header: `00 04 00 00 00 00 00 00` (size=1, tag=0)
-- Value: `01 00 00 00 00 00 00 00` (Val_long 0 = 1)
+For non-recursive code with no functions, it should just emit the init code. But perhaps the runtime expects the init code to be at a specific location or have a specific format.
 
-### 6. Executable File Format
+### 5. Stack/Environment Setup
 
-```
-+------------------+
-| Code Section     |  <- ZAM instructions
-+------------------+
-| Data Section     |  <- Global data in intern format
-+------------------+
-| Trailer (20 bytes)
-+------------------+
-  - code_size (4 bytes, big-endian)
-  - data_size (4 bytes, big-endian)
-  - symbol_size (4 bytes, big-endian) - always 0
-  - debug_size (4 bytes, big-endian) - always 0
-  - magic "CL07" (4 bytes)
-```
+The runtime might expect specific stack or environment setup that isn't happening. The ZAM uses:
+- Argument stack (asp)
+- Return stack (rsp)
+- Environment (env)
+- Cache size (cache_size)
 
-### 7. Compilation Pipeline
+If these aren't initialized correctly before the bytecode runs, it could cause a segfault.
 
-```
-Lambda AST
-    |
-    v
-[ collectSlots ] ---> SlotMap (globals, constants)
-    |
-    v
-[ compExpr ] -------> ZAM Instructions (with labels)
-    |
-    v
-[ emitPhrase ] -----> Relocated bytecode (label resolution)
-    |
-    v
-[ serialize ] ------> Code bytes + Data bytes
-    |
-    v
-[ writeFile ] ------> .byt file with trailer
-```
+## Next Steps for Debugging
 
-## Key Algorithms
+1. **Add runtime debugging:** Build the C runtime with debug output to see where it crashes
+2. **Compare with working bytecode:** Use the reference Caml Light compiler to generate bytecode for the same program and compare
+3. **Simplify test case:** Try even simpler programs like just `1` or `()` to see if those work
+4. **Check data section:** Verify the data section format matches what the runtime expects
+5. **Add RETURN instruction:** Try adding a RETURN before STOP to see if that helps
 
-### Tail Call Detection
-```haskell
-isReturn :: Code -> Bool
-isReturn (KReturn : _) = True
-isReturn (KLabel _ : c) = isReturn c  -- skip labels
-isReturn _ = False
-```
-Used to choose between `KApply` (non-tail) and `KTermApply` (tail).
+## Files Modified
 
-### Label Backpatching
-1. Emit placeholder offset (0) for branches
-2. Record label position when encountered
-3. After all code emitted, calculate relative offsets
-4. Patch branch instructions with correct offsets
+- `src/Emit.hs`: Fixed state management in `defineLabel` and branch offset calculation
+- `src/ZAM.hs`: Various compilation fixes (not related to the crash)
 
-### Decision Tree Compilation
-Pattern matching compiles to nested tests with shared failure branches:
-```haskell
-compTests :: [Test] -> Lambda -> Lambda -> Label -> Code -> CompileM Code
-```
-Generates efficient code without redundant tests via shared static failure labels.
+## Key Lessons
 
-## Type System
+1. **State management in monads:** Be careful with `put` vs `modify` - `put` replaces the entire state, potentially losing concurrent modifications
 
-**Monadic Compilation:**
-```haskell
-type CompileM = StateT CompilerState (Writer [String])
-```
-- State: Label counter
-- Writer: Compilation trace for debugging
+2. **Branch offset calculation:** Always consider the runtime's execution model:
+   - Where is pc when the offset is read?
+   - Where is pc when the offset is added?
+   - The offset is relative to which point?
 
-**State Management:**
-```haskell
-data CompilerState = CS { csNextLabel :: Int }
-```
+3. **Bytecode verification:** When analyzing bytecode, carefully trace through position by position to avoid miscounting
 
-## Testing
-
-Example Lambda expressions in `Main.hs`:
-- `example1`: `let x = 1 in x + 2` -- basic arithmetic
-- `example2`: `let rec fact n = if n <= 1 then 1 else n * fact(n-1) in fact 5` -- recursion
-
-Current output: Bytecode files are generated but crash the runtime with SIGSEGV.
-
-## References
-
-- `doc/zinc.md` - The ZINC experiment paper (compilation schemes)
-- `ref/cl75/src/runtime/intern.c` - Caml Light data format
-- `ref/cl75/src/linker/opcodes.ml` - Bytecode opcode definitions
-- `ref/cl75/src/runtime/instruct.h` - Runtime instruction definitions
+4. **Hex dump reading:** Group bytes logically by instruction, not just by position, to understand the structure

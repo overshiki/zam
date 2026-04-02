@@ -10,7 +10,8 @@ import Control.Monad
 import Control.Monad.Reader
 import Control.Monad.State
 import Data.Bits
-import Data.List (foldl')
+import Debug.Trace
+import Data.List (foldl', foldl')
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.ByteString as BS
 import Data.Binary.Put
@@ -195,7 +196,10 @@ emptyEmitState :: EmitState
 emptyEmitState = EmitState M.empty 0 M.empty
 
 out :: Word8 -> EmitM ()
-out b = modify $ \s -> s { esBytes = M.insert (esPos s) b (esBytes s), esPos = esPos s + 1 }
+out b = do
+    s <- get
+    let pos = esPos s
+    put $! s { esBytes = M.insert pos b (esBytes s), esPos = pos + 1 }
 
 outShort :: Int -> EmitM ()
 outShort i = do
@@ -203,37 +207,50 @@ outShort i = do
     out (fromIntegral (i `shiftR` 8))
 
 patchShort :: Position -> Int -> EmitM ()
-patchShort pos val = modify $ \s -> s
-    { esBytes = M.insert pos (fromIntegral val)
+patchShort pos val = do
+    s <- get
+    put $! s { esBytes = M.insert pos (fromIntegral val)
                 (M.insert (pos + 1) (fromIntegral (val `shiftR` 8)) (esBytes s))
-    }
+             }
 
 defineLabel :: Label -> EmitM ()
-defineLabel lbl = do
-    s <- get
+defineLabel lbl = modify $ \s ->
     let def = esPos s
-    case M.lookup lbl (esLabels s) of
-        Just (Right backpatches) ->
-            forM_ backpatches $ \(pos, orig) -> patchShort pos (def - orig)
-        _ -> return ()
-    put s { esLabels = M.insert lbl (Left def) (esLabels s) }
-
-outLabelWithOrig :: Position -> Label -> EmitM ()
-outLabelWithOrig orig lbl = do
-    s <- get
-    case M.lookup lbl (esLabels s) of
-        Just (Left def) -> outShort (def - orig)
-        _ -> do
-            let backpatches = case M.lookup lbl (esLabels s) of
-                    Just (Right ps) -> ps
-                    _ -> []
-            put s { esLabels = M.insert lbl (Right ((esPos s, orig) : backpatches)) (esLabels s) }
-            outShort 0
+        -- First patch any existing backpatches
+        -- The offset is added to pc AFTER reading the 2-byte offset,
+        -- so subtract 2 from the calculation
+        sPatched = case M.lookup lbl (esLabels s) of
+            Just (Right backpatches) ->
+                let bytes' = foldl' (\bytes (pos, orig) -> 
+                        let val = def - orig - 2
+                            bytes1 = M.insert pos (fromIntegral val) bytes
+                            bytes2 = M.insert (pos + 1) (fromIntegral (val `shiftR` 8)) bytes1
+                        in bytes2) (esBytes s) backpatches
+                in s { esBytes = bytes' }
+            _ -> s
+        -- Then record the label definition
+    in sPatched { esLabels = M.insert lbl (Left def) (esLabels sPatched) }
 
 outLabel :: Label -> EmitM ()
 outLabel lbl = do
     s <- get
-    outLabelWithOrig (esPos s) lbl
+    let pos = esPos s
+    case M.lookup lbl (esLabels s) of
+        Just (Left def) -> 
+            -- Label already defined, emit the offset directly
+            -- Offset is relative to the end of the branch instruction
+            outShort (def - pos - 2)
+        _ -> 
+            -- Label not defined yet, emit placeholder and record backpatch in one transaction
+            modify $ \s' ->
+                let backpatches = case M.lookup lbl (esLabels s') of
+                        Just (Right ps) -> ps
+                        _ -> []
+                    -- Insert placeholder bytes
+                    bytes' = M.insert pos 0 (esBytes s')
+                    bytes'' = M.insert (pos + 1) 0 bytes'
+                in s' { esBytes = bytes'', esPos = pos + 2,
+                        esLabels = M.insert lbl (Right ((pos, pos) : backpatches)) (esLabels s') }
 
 getGlobalSlot :: QualifiedIdent -> EmitM Int
 getGlobalSlot q = do
@@ -360,8 +377,19 @@ emitSwitch :: V.Vector Label -> EmitM ()
 emitSwitch tbl = do
     out switch
     out (fromIntegral (V.length tbl))
+    -- For switch, all offsets are relative to the start of the jump table
     orig <- gets esPos
-    V.forM_ tbl (outLabelWithOrig orig)
+    -- First, emit placeholders for all entries
+    mapM_ (\_ -> outShort 0) [0 .. V.length tbl - 1]
+    -- Then record backpatches for all labels  
+    modify $ \s ->
+        let recordBackpatch (idx, s') lbl =
+                let pos = orig + idx * 2
+                    backpatches = case M.lookup lbl (esLabels s') of
+                        Just (Right ps) -> ps
+                        _ -> []
+                in (idx + 1, s' { esLabels = M.insert lbl (Right ((pos, orig) : backpatches)) (esLabels s') })
+        in snd $ V.foldl' recordBackpatch (0, s) tbl
 
 emitInstrs :: Code -> EmitM ()
 emitInstrs [] = return ()
