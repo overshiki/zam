@@ -10,6 +10,7 @@ import Control.Monad
 import Control.Monad.Reader
 import Control.Monad.State
 import Data.Bits
+import Debug.Trace
 import Data.List (foldl', foldl')
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.ByteString as BS
@@ -222,7 +223,7 @@ defineLabel lbl = modify $ \s ->
         sPatched = case M.lookup lbl (esLabels s) of
             Just (Right backpatches) ->
                 let bytes' = foldl' (\bytes (pos, orig) -> 
-                        let val = def - orig - 2
+                        let val = def - orig
                             bytes1 = M.insert pos (fromIntegral val) bytes
                             bytes2 = M.insert (pos + 1) (fromIntegral (val `shiftR` 8)) bytes1
                         in bytes2) (esBytes s) backpatches
@@ -238,8 +239,8 @@ outLabel lbl = do
     case M.lookup lbl (esLabels s) of
         Just (Left def) -> 
             -- Label already defined, emit the offset directly
-            -- Offset is relative to the end of the branch instruction
-            outShort (def - pos - 2)
+            -- branch() adds offset directly to pc without skipping offset bytes first
+            outShort (def - pos)
         _ -> 
             -- Label not defined yet, emit placeholder and record backpatch in one transaction
             modify $ \s' ->

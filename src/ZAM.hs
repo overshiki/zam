@@ -746,7 +746,8 @@ compileRest code = do
             -- For function bodies, we need to add KGrab to capture the argument
             -- The exp here is the raw body, not wrapped in LFunction, so we add GRAB manually
             expCode <- compExpr noLabel exp (KReturn : code)
-            let funcCode = KGrab : expCode
+            -- First argument is passed in cache by APPLY, no GRAB needed for single-arg functions
+            let funcCode = expCode
             restCode <- compileRest (KLabel lbl : funcCode)
             return restCode
 
