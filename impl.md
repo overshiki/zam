@@ -101,7 +101,29 @@ Added debug fprintf statements to runtime/interp.c for tracing execution:
 - Functions are placed before init code (with BRANCH to skip over them)
 - Recursive functions use DUMMY/LET/CUR/UPDATE sequence for self-reference
 
+## 6. Added Lexer and Parser (Issue 8)
+**Reason**: The compiler previously only worked with hardcoded AST values. To make it usable, we need to parse actual ML source files.
+
+**Changes**:
+- Created `Lexer.hs` - Tokenizes ML source code (keywords, identifiers, operators, integers)
+- Created `Parser.hs` - Recursive descent parser with proper variable scoping
+  - Supports let/let rec, if-then-else, functions (fun), application
+  - Operator precedence: comparison < addition/subtraction < multiplication < application
+  - Proper variable binding with De Bruijn indices
+- Updated `Main.hs` to accept source files as command-line arguments
+
+**Usage**:
+```bash
+# Run built-in examples
+cabal run zam
+
+# Compile and run a source file
+cabal run zam factorial.ml
+```
+
 ## Current Status
 - Factorial example now computes 5! = 120 correctly
 - All basic examples (example1, example2) work
 - Recursive let bindings properly create self-referential closures
+- Can compile ML source files from command line
+- Parser supports: let, let rec, if-then-else, fun, arithmetic operators, function application
