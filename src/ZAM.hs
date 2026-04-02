@@ -364,12 +364,14 @@ compExpr staticFail (LLet args body) code = do
     go args
 
 -- 单递归 let
+-- 使用 DUMMY; LET; CLOSURE; UPDATE 序列确保闭包捕获自己
 compExpr staticFail (LLetRec [(LFunction f, _)] body) code = do
     let code1 = if isReturn code then code else KEndLet 1 : code
     lbl <- newLabel
     pushToCompile f lbl
     bodyCode <- compExpr staticFail body code1
-    return $ KLetRec1 lbl : bodyCode
+    -- 正确顺序: DUMMY创建占位符 -> LET绑定到环境 -> CLOSURE创建闭包 -> UPDATE更新占位符
+    return $ KPrim (PDummy 1) : KLet : KClosure lbl : KPush : KAccess 0 : KPrim PUpdate : bodyCode
 
 -- 多递归 let
 compExpr staticFail (LLetRec args body) code = do

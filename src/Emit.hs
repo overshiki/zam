@@ -39,6 +39,7 @@ constByte, constShort, getGlobal, setGlobal, cur, switch, branch, branchIf, bran
   incr, decr, floatOp, intOfFloat, eqFloat, neqFloat, ltFloat, gtFloat, leFloat, geFloat,
   stringLength, getStringChar, setStringChar, eqString, neqString, ltString, gtString,
   leString, geString, makeVector, vectLength, getVectItem, setVectItem, break :: Word8
+-- Instruction opcodes - MUST match runtime/instruct.h
 constByte = 0
 constShort = 1
 getGlobal = 2
@@ -443,6 +444,7 @@ emitPhrase :: ZAMPhrase -> EmitM ()
 emitPhrase phr = case phr of
     ZAMPhrase { kphFcts = [] } -> emitInstrs (kphInit phr)
     ZAMPhrase { kphRec = False } -> do
+        -- Branch over functions to init code (standard layout)
         emitInstrs [KBranch 0]
         emitInstrs (kphFcts phr)
         defineLabel 0
@@ -580,7 +582,8 @@ serializeGlobalData = BS.pack
 emitZAM :: ZAMPhrase -> (BS.ByteString, BS.ByteString)
 emitZAM phr = (getCodeBytes finalState, dataBytes)
   where
-    code = kphInit phr ++ kphFcts phr
+    -- Match the order used in emitPhrase: for kphRec=False, functions come before init
+    code = if kphRec phr then kphInit phr ++ kphFcts phr else kphFcts phr ++ kphInit phr
     slotMap = collectSlots code
     -- For now, use hardcoded global data (block with 1 field = 0)
     -- TODO: properly serialize literals and globals when needed

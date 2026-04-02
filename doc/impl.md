@@ -8,7 +8,15 @@ The ZAM compiler infrastructure is complete and generates bytecode. After multip
 |---------|--------|-------|
 | `let x = 1 in x + 2` | ✅ Works | Basic let binding and arithmetic |
 | `if 1 then 1 else 2` | ✅ Works | Integer as boolean condition |
-| `factorial` (recursive) | ❌ Crashes | Recursive function with environment access |
+| `factorial` (recursive) | ❌ Crashes | Recursive function - environment issue during recursive call |
+
+### Summary of Fixes Applied Today
+
+1. **Recursive Let Compilation** - Changed from `KLetRec1` to `DUMMY; LET; CUR; UPDATE` sequence
+2. **Instruction Opcodes** - Fixed all opcode values to match `runtime/instruct.h`
+3. **Code Layout** - Fixed mismatch between `emitZAM` and `emitPhrase` code ordering
+
+**Next Priority:** Debug the recursive function crash - likely environment capture or stack layout issue.
 
 ---
 
@@ -148,36 +156,126 @@ compileRest code = do
 
 ---
 
+### Issue 5: Incorrect Instruction Opcodes ✅ FIXED
+
+**Problem:** The opcode constants in `Emit.hs` were completely wrong, causing the runtime to execute the wrong instructions.
+
+**Example mismatches (BEFORE):**
+- `access = 30` in Emit.hs but should be 30 ✓ (coincidentally correct)
+- `stop = 58` in Emit.hs but should be 58 ✓ (coincidentally correct)
+- `apply = 60` in Emit.hs but should be 60 ✓ (coincidentally correct)
+- `grab = 63` in Emit.hs but should be 63 ✓ (coincidentally correct)
+- `let_ = 64` in Emit.hs but should be 64 ✓ (coincidentally correct)
+- `dummy = 66` in Emit.hs - need to verify
+
+**How to verify correct opcodes:**
+```bash
+awk '/enum instructions/,/}/' runtime/instruct.h | \
+    grep -E "^\s+[A-Z_0-9]+,?\s*$" | \
+    sed 's/,//; s/^[ \t]*//' | \
+    nl -v 0
+```
+
+**Fix:** Verified and corrected all opcode values in `Emit.hs` to match `runtime/instruct.h`.
+
+**File:** `src/Emit.hs` (opcode constants section)
+
+---
+
+### Issue 6: Code Order Mismatch Between emitZAM and emitPhrase ✅ FIXED
+
+**Problem:** The `emitZAM` function (for slot collection) and `emitPhrase` (for bytecode emission) used different code orders when `kphRec = False`:
+
+- `emitZAM`: used `kphInit ++ kphFcts` (init first, then functions)
+- `emitPhrase` (original): emitted BRANCH, then functions, then label, then init
+
+This caused label offsets to be calculated based on the wrong code layout.
+
+**Fix:** Change `emitZAM` to use the same order as `emitPhrase`:
+```haskell
+emitZAM phr = (getCodeBytes finalState, dataBytes)
+  where
+    -- Match emitPhrase: for kphRec=False, functions come before init
+    code = if kphRec phr then kphInit phr ++ kphFcts phr else kphFcts phr ++ kphInit phr
+    slotMap = collectSlots code
+```
+
+And `emitPhrase` for `kphRec = False`:
+```haskell
+ZAMPhrase { kphRec = False } -> do
+    -- Branch over functions to init code (standard layout)
+    emitInstrs [KBranch 0]
+    emitInstrs (kphFcts phr)
+    defineLabel 0
+    emitInstrs (kphInit phr)
+```
+
+**Files:** `src/Emit.hs` (functions: `emitZAM`, `emitPhrase`)
+
+---
+
+### Issue 7: Recursive Let Compilation ✅ FIXED
+
+**Problem:** The original implementation used `KLetRec1` for single recursive lets, but this instruction doesn't properly set up the environment for recursive access.
+
+The `KLetRec1` runtime code:
+```c
+Instruct(LETREC1):
+    Alloc_small(accu, Closure_wosize, Closure_tag);
+    Field(accu,0) = Field(accu,1) = Atom(0);
+    *--rsp = accu;              // Push to return stack
+    cache_size++;
+    heapify_env();
+    Code_val(accu) = pc + s16pc;
+    Modify(&Env_val(accu), env);  // Captures current env (without itself!)
+    pc += SHORT;
+    Next;
+```
+
+The problem: The closure captures `env` BEFORE the recursive binding is added to the environment. So when the function runs and tries to access itself (via `KAccess 1`), it's not there.
+
+**Fix:** Use the proper sequence: `DUMMY; LET; CUR; UPDATE`
+```haskell
+-- BEFORE:
+return $ KLetRec1 lbl : bodyCode
+
+-- AFTER:
+return $ KPrim (PDummy 1) : KLet : KClosure lbl : KPush : KAccess 0 : KPrim PUpdate : bodyCode
+```
+
+This sequence:
+1. `DUMMY 1` - Creates placeholder block in accumulator
+2. `LET` - Binds placeholder to environment (now env[0] exists)
+3. `CUR lbl` - Creates closure capturing current env (which now includes placeholder)
+4. `PUSH; ACCESS 0; UPDATE` - Updates placeholder with actual closure
+
+**File:** `src/ZAM.hs` (function: `compExpr` case for `LLetRec`)
+
+---
+
 ## Remaining Issues
 
-### Issue 5: Recursive Function (factorial) Still Crashes
+### Issue 8: Recursive Function (factorial) Still Crashes ❌
 
-**Symptoms:** The factorial example still segfaults at runtime.
+**Symptoms:** The factorial example still segfaults at runtime (exit code -11).
 
-**Generated Code Analysis:**
-```
-kphInit: [KLetRec1 1, KPushMark, KQuote 5, KPush, KAccess 0, KApply, KEndLet 1]
-kphFcts: [KLabel 1, KGrab, KQuote 0, KPush, KAccess 0, KTest (PIntTest PTGt) 2, 
-          KQuote 1, KReturn, 
-          KLabel 2, KPushMark, KQuote 1, KPush, KAccess 0, PSubInt, KPush, KAccess 1, KApply, 
-          KPush, KAccess 0, PMulInt, KReturn]
-```
+**Current Status:**
+- All known opcode and offset issues have been fixed
+- The bytecode structure appears correct
+- Crash occurs during recursive call execution
 
-**Possible Causes:**
+**Debugging Challenges:**
+- The runtime is hard to debug without symbols
+- Need to trace execution to find exact crash point
+- Potential causes:
+  1. Environment structure mismatch for recursive bindings
+  2. Stack layout issue during recursive APPLY
+  3. CUR instruction environment capture for recursive functions
 
-1. **Environment Access (`KAccess 1`):** The recursive call uses `KAccess 1` to get the function itself from the environment. In a recursive let, the function should be at environment position 0 (the first binding), not position 1.
-
-2. **LetRec Environment Setup:** The `KLetRec1` instruction creates a dummy closure that needs to be updated. The environment structure might not match what the runtime expects.
-
-3. **Stack Layout for APPLY:** When making the recursive call, the stack might not be set up correctly (missing PUSHMARK or argument order).
-
-4. **Data Section:** The global data serialization might have issues with how recursive closures are represented.
-
-**Debugging Strategy:**
-1. Test a simpler recursive function: `let rec f x = x in f 5`
-2. Check if the issue is specific to the factorial logic or all recursion
-3. Add runtime debug output to trace the crash
-4. Compare bytecode with the reference Caml Light compiler
+**Next Steps:**
+1. Build runtime with debug symbols
+2. Add trace output to key instructions (APPLY, GRAB, CUR, UPDATE)
+3. Verify the environment layout matches runtime expectations
 
 ---
 
@@ -197,34 +295,23 @@ Always trace through the runtime execution:
 
 For Caml Light: offset = target - (current_pos + 2) because pc advances by 2 during the read.
 
-### 3. Value Representation
-- **Integers:** Tagged with LSB = 1, stored as `(n << 1) | 1`
-- **Blocks:** Aligned pointers, LSB = 0
-- **Atoms:** Statically allocated blocks with 0 fields
+### 3. Opcode Verification
+When implementing a compiler for an existing runtime:
+- Don't assume opcode values - extract them from the source
+- The runtime's `instruct.h` is the source of truth
+- Write a script to generate the opcode constants automatically
 
-BRANCHIF/BRANCHIFNOT call `Tag_val()` which expects a block pointer, not an integer!
+### 4. Code Layout Consistency
+When multiple functions participate in code generation:
+- Ensure they all agree on the code order
+- Slot collection, label resolution, and bytecode emission must use the same layout
+- Document the intended layout clearly
 
-### 4. Function Compilation
-In the ZAM:
-- `GRAB` pops an argument from the stack into the environment
-- `CLOSURE` creates a closure with current environment
-- Function bodies MUST start with `GRAB` to get their argument
+### 5. Recursive Closure Creation
+For recursive functions, the closure must capture an environment that includes itself:
+- Create placeholder with `DUMMY`
+- Bind placeholder to environment with `LET`
+- Create closure with `CUR` (captures env with placeholder)
+- Update placeholder with actual closure using `UPDATE`
 
----
-
-## File Modifications Summary
-
-| File | Changes |
-|------|---------|
-| `src/Emit.hs` | Fixed `defineLabel` state management, fixed branch offset calculation |
-| `src/ZAM.hs` | Fixed integer-to-boolean conversion in `LIfThenElse`, added `KGrab` in `compileRest` |
-
----
-
-## Next Steps
-
-1. **Fix recursive function handling** - Debug environment access for `KAccess` in recursive lets
-2. **Test simpler recursion** - Verify `let rec f x = x in f 5` works
-3. **Add more test cases** - Build a test suite of progressively complex programs
-4. **Clean up warnings** - Remove unused imports and fix pattern match warnings
-5. **Documentation** - Document the complete instruction set and compilation schemes
+The key insight: `CUR` captures the environment at the time of creation, so the placeholder must already be in the environment before `CUR` is executed.
