@@ -10,7 +10,6 @@ import Control.Monad
 import Control.Monad.Reader
 import Control.Monad.State
 import Data.Bits
-import Debug.Trace
 import Data.List (foldl', foldl')
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.ByteString as BS

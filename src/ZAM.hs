@@ -496,7 +496,20 @@ compExpr staticFail (LHandle body handler) code = do
 
 -- 条件分支
 compExpr staticFail (LIfThenElse cond ifso ifnot) code =
-    compTest2 staticFail cond ifso ifnot code
+    -- If the condition is an integer (not already a boolean/test),
+    -- we need to convert it to a boolean by comparing with 0
+    let cond' = case cond of
+            LConst (SCAtom (ACInt n)) -> 
+                -- Convert integer constant to comparison
+                LPrim (PIntComp PTNoteq) [cond, LConst (SCAtom (ACInt 0))]
+            LVar _ -> 
+                -- Convert variable to comparison  
+                LPrim (PIntComp PTNoteq) [cond, LConst (SCAtom (ACInt 0))]
+            LPrim (PIntComp _) _ -> cond  -- Already a comparison
+            LPrim (PFloatComp _) _ -> cond  -- Already a comparison
+            LPrim (PStringComp _) _ -> cond  -- Already a comparison
+            _ -> cond  -- Other cases
+    in compTest2 staticFail cond' ifso ifnot code
 
 -- 序列
 compExpr staticFail (LSequence exp1 exp2) code = do
@@ -728,8 +741,11 @@ compileRest code = do
     case m of
         Nothing -> return code
         Just (exp, lbl) -> do
+            -- For function bodies, we need to add KGrab to capture the argument
+            -- The exp here is the raw body, not wrapped in LFunction, so we add GRAB manually
             expCode <- compExpr noLabel exp (KReturn : code)
-            restCode <- compileRest (KLabel lbl : expCode)
+            let funcCode = KGrab : expCode
+            restCode <- compileRest (KLabel lbl : funcCode)
             return restCode
 
 compileLambda :: Bool -> Lambda -> CompileM ZAMPhrase
