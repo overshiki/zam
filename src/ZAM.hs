@@ -126,6 +126,7 @@ data Lambda
     | LLet [Lambda] Lambda              -- 多参数let
     | LLetRec [(Lambda, Int)] Lambda    -- (定义, 大小), 主体
     | LPrim Primitive [Lambda]
+    | LCCall String Int [Lambda]            -- C primitive name, arity, arguments
     | LCond Lambda [(AtomicConstant, Lambda)]  -- 常量分支
     | LSwitch Int Lambda [(ConstrTag, Lambda)] -- size, 参数, 分支
     | LStaticFail Int                   -- 跳转标签，弹出n个环境
@@ -191,6 +192,9 @@ data ZAMInstruction
     
     -- 原语
     | KPrim Primitive
+    
+    -- C primitive calls
+    | KCCall String Int                 -- primitive name, arity
     
     -- 异常
     | KPushTrap Label
@@ -471,6 +475,12 @@ compExpr staticFail (LPrim p explist) code = do
     listCode <- compExpList explist (KPrim p : code)
     return listCode
 
+-- C primitive call
+-- C_CALLn expects: accu = first arg, asp[0..] = remaining args in order
+compExpr staticFail (LCCall name arity explist) code = do
+    listCode <- compExpListCCall explist (KCCall name arity : code)
+    return listCode
+
 -- 静态异常处理（优化）
 compExpr staticFail (LStaticHandle body (LStaticFail 0)) code =
     compExpr staticFail body code
@@ -627,6 +637,26 @@ compExpList (exp:rest) code = do
     expCode <- compExpr noLabel exp code
     restCode <- compExpList rest (KPush : expCode)
     return restCode
+
+-- Compile expressions for C calls
+-- C_CALLn expects: accu = first arg, asp[0..] = remaining args in order
+-- For [arg1, arg2]: arg1 in accu, arg2 in asp[0]
+-- Compile order: arg2, PUSH, arg1, C_CALL
+-- 
+-- NOTE: This is a simplified version that handles common cases directly.
+-- For full support, we'd need to handle arbitrary expressions.
+compExpListCCall :: [Lambda] -> Code -> CompileM Code
+compExpListCCall [] code = return code
+compExpListCCall [exp] code = compExpr noLabel exp code
+-- For two args, build code manually to ensure correct order
+compExpListCCall [arg1, arg2] code = 
+    return $ compileArg arg2 ++ [KPush] ++ compileArg arg1 ++ code
+  where
+    compileArg (LConst sc) = [KQuote sc]
+    compileArg (LVar n) = [KAccess n]
+    compileArg _ = error "CCall arg must be constant or variable"
+-- For now, only support up to 2 args
+compExpListCCall _ _ = error "CCall with >2 args not fully supported"
 
 -- 双分支测试编译
 compTest2 :: Label -> Lambda -> Lambda -> Lambda -> Code -> CompileM Code

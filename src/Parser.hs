@@ -2,11 +2,11 @@
 module Parser (parse) where
 
 import Control.Applicative (Alternative(..))
-import Control.Monad (zipWithM)
+import Control.Monad (zipWithM, replicateM)
 import Data.List (foldl')
 import qualified Data.Map as M
 import Lexer
-import ZAM (Lambda(..), StructConstant(..), AtomicConstant(..), Primitive(..), PrimTest(..))
+import ZAM (Lambda(..), StructConstant(..), AtomicConstant(..), Primitive(..), PrimTest(..), QualifiedIdent(..))
 
 -- Parser with scope
 type Scope = M.Map String Int
@@ -193,7 +193,15 @@ parseApp = do
     return $ foldl' (\f arg -> LApply f [arg]) (head atoms) (tail atoms)
 
 parseAtom :: Parser Lambda
-parseAtom = parseParen <|> parseVar <|> parseConst
+parseAtom = parseParen <|> parseCCallAtom <|> parseVar <|> parseConst
+
+parseCCallAtom :: Parser Lambda
+parseCCallAtom = do
+    match TokCCall
+    name <- matchIdent
+    arity <- matchInt
+    args <- replicateM arity parseAtom
+    return $ LCCall name arity args
 
 parseParen :: Parser Lambda
 parseParen = do

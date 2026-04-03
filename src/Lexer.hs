@@ -7,7 +7,7 @@ import Control.Applicative (Alternative(..))
 -- Tokens
 data Token
     = TokLet | TokRec | TokIn | TokIf | TokThen | TokElse
-    | TokFun | TokArrow
+    | TokFun | TokArrow | TokCCall
     | TokLParen | TokRParen | TokPlus | TokMinus | TokStar | TokSlash
     | TokEq | TokLt | TokGt | TokLe | TokGe
     | TokInt Int | TokIdent String | TokEOF
@@ -50,4 +50,5 @@ lexer (c:cs)
             "then" -> TokThen
             "else" -> TokElse
             "fun" -> TokFun
+            "ccall" -> TokCCall
             _ -> TokIdent s

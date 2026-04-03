@@ -43,6 +43,7 @@ cabal run zam factorial.ml
 - **Recursive functions**: `let rec f x = expr in expr`
 - **Anonymous functions**: `fun x -> expr`
 - **Function application**: `f arg`
+- **C primitive calls**: `ccall name arity args...` (e.g., `ccall sys_time 0`, `ccall open_descriptor 1 1`)
 
 ## Example Programs
 
@@ -87,6 +88,7 @@ Ready-to-run example programs are in the `data/` directory:
 | `fun.ml` | Simple function definition |
 | `power.ml` | Recursive power function (2^n) |
 | `compare.ml` | Comparison operators |
+| `time.ml` | C primitive call (sys_time) |
 
 Run any example with:
 ```bash

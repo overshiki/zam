@@ -333,6 +333,29 @@ emitPrim p = case p of
     PStringComp tst -> outBoolTest eqString tst
     _               -> error $ "Unsupported primitive in KPrim: " ++ show p
 
+-- C primitive table: name -> index in runtime's cprim array
+primitiveIndex :: String -> Int
+primitiveIndex name = case name of
+    "open_descriptor" -> 43
+    "output_int" -> 48
+    "output_char" -> 47
+    "flush" -> 46
+    "sys_open" -> 79
+    "close_out" -> 52
+    "sys_time" -> 83
+    _ -> error $ "Unknown primitive: " ++ name
+
+emitCCall :: String -> Int -> EmitM ()
+emitCCall name arity = do
+    let idx = primitiveIndex name
+    case arity of
+        1 -> out cCall1 >> outShort idx
+        2 -> out cCall2 >> outShort idx
+        3 -> out cCall3 >> outShort idx
+        4 -> out cCall4 >> outShort idx
+        5 -> out cCall5 >> outShort idx
+        _ -> out cCallN >> out (fromIntegral arity) >> outShort idx
+
 emitQuote :: StructConstant -> EmitM ()
 emitQuote sc = case sc of
     SCAtom (ACInt i)     -> outIntConst i
@@ -416,6 +439,7 @@ emitInstrs code = case code of
     (KLetRec1 lbl : rest) -> out letRec1 >> outLabel lbl >> emitInstrs rest
     (KMakeBlock tag n : rest) -> emitMakeBlock tag n >> emitInstrs rest
     (KPrim p : rest) -> emitPrim p >> emitInstrs rest
+    (KCCall name arity : rest) -> emitCCall name arity >> emitInstrs rest
     (KPushTrap lbl : rest) -> out pushTrap >> outLabel lbl >> emitInstrs rest
     (KPopTrap : rest) -> out popTrap >> emitInstrs rest
     (KLabel lbl : rest) -> defineLabel lbl >> emitInstrs rest
