@@ -640,23 +640,82 @@ compExpList (exp:rest) code = do
 
 -- Compile expressions for C calls
 -- C_CALLn expects: accu = first arg, asp[0..] = remaining args in order
--- For [arg1, arg2]: arg1 in accu, arg2 in asp[0]
--- Compile order: arg2, PUSH, arg1, C_CALL
 -- 
--- NOTE: This is a simplified version that handles common cases directly.
--- For full support, we'd need to handle arbitrary expressions.
+-- IMPORTANT: compExpr PREPENDS instructions to the code list!
+-- So if we want [A, B, C, code], we need to compile C, then B, then A
+--
+-- For C_CALL2 [arg1, arg2]:
+--   We want: KQuote arg2, KPush, KAccess arg1, KCCall ..., code
+--   Since compExpr prepends:
+--     - Compile arg1 with continuation (KPush : KQuote arg2 : code) -> KAccess arg1 : KPush : KQuote arg2 : code
+--     - Wait, that gives wrong order too!
+--
+-- Let me think again:
+--   compExpr arg code = return (instr ++ code)
+--   So compExpr arg1 (compExpr arg2 code) = instr1 ++ (instr2 ++ code) = instr1 ++ instr2 ++ code
+--   We want: arg2_instr, PUSH, arg1_instr, code
+--   So: compExpr arg2 (KPush : arg1_instr ++ code)? No, arg1_instr is not known yet.
+--
+-- Solution: Build the code manually since we know the exact instructions
 compExpListCCall :: [Lambda] -> Code -> CompileM Code
 compExpListCCall [] code = return code
-compExpListCCall [exp] code = compExpr noLabel exp code
--- For two args, build code manually to ensure correct order
-compExpListCCall [arg1, arg2] code = 
-    return $ compileArg arg2 ++ [KPush] ++ compileArg arg1 ++ code
+compExpListCCall [exp] code = compExpr noLabel (adjustVars exp code) code
+compExpListCCall [arg1, arg2] code = do
+    -- We want: arg2_code, PUSH, arg1_code, KCCall, code
+    -- Since compExpr prepends, we need to build backwards
+    -- Build arg1's code separately and prepend it
+    arg1Instrs <- compileArg arg1
+    arg2Instrs <- compileArg arg2
+    return $ arg2Instrs ++ [KPush] ++ arg1Instrs ++ code
   where
-    compileArg (LConst sc) = [KQuote sc]
-    compileArg (LVar n) = [KAccess n]
+    compileArg (LConst sc) = return [KQuote sc]
+    -- For LVar n: we need to adjust the index because when this C call runs,
+    -- only outer bindings are active. The variable index from the parser
+    -- assumes all enclosing lets are active, but we're evaluating a let RHS
+    -- where the current let binding hasn't been pushed yet.
+    -- We detect this by checking if the continuation has a KLet - if so,
+    -- we decrement the index to account for the not-yet-active binding.
+    compileArg (LVar n) = return [KAccess (adjustIndex n code)]
     compileArg _ = error "CCall arg must be constant or variable"
+    
+    -- Adjust variable index based on how many KLet instructions will follow
+    -- the C call (these represent bindings that aren't active yet)
+    adjustIndex n c = max 0 (n - countPendingLets c)
 -- For now, only support up to 2 args
 compExpListCCall _ _ = error "CCall with >2 args not fully supported"
+
+-- Count KLet instructions in the continuation (these are pending bindings)
+countPendingLets :: Code -> Int
+countPendingLets [] = 0
+countPendingLets (KLet : rest) = 1 + countPendingLets rest
+countPendingLets (_ : rest) = countPendingLets rest
+
+-- Adjust variable indices in an expression based on pending lets
+adjustVars :: Lambda -> Code -> Lambda
+adjustVars exp code =
+    let pending = countPendingLets code
+    in if pending == 0 then exp else adjust pending exp
+  where
+    adjust :: Int -> Lambda -> Lambda
+    adjust p (LVar n) = LVar (max 0 (n - p))
+    adjust _ e@(LConst _) = e
+    adjust p (LApply f args) = LApply (adjust p f) (map (adjust p) args)
+    adjust p (LFunction body) = LFunction (adjust p body)
+    adjust p (LLet rhss body) = LLet (map (adjust p) rhss) (adjust p body)
+    adjust p (LLetRec defs body) = LLetRec (map (\(e, sz) -> (adjust p e, sz)) defs) (adjust p body)
+    adjust p (LPrim prim args) = LPrim prim (map (adjust p) args)
+    adjust p (LCCall name arity args) = LCCall name arity (map (adjust p) args)
+    adjust p (LCond arg cases) = LCond (adjust p arg) (map (\(c, e) -> (c, adjust p e)) cases)
+    adjust p (LSwitch size arg cases) = LSwitch size (adjust p arg) (map (\(t, e) -> (t, adjust p e)) cases)
+    adjust _ e@(LStaticFail _) = e
+    adjust p (LStaticHandle body handler) = LStaticHandle (adjust p body) (adjust p handler)
+    adjust p (LHandle body handler) = LHandle (adjust p body) (adjust p handler)
+    adjust p (LIfThenElse cond t f) = LIfThenElse (adjust p cond) (adjust p t) (adjust p f)
+    adjust p (LSequence e1 e2) = LSequence (adjust p e1) (adjust p e2)
+    adjust p (LWhile cond body) = LWhile (adjust p cond) (adjust p body)
+    adjust p (LFor start stop up body) = LFor (adjust p start) (adjust p stop) up (adjust p body)
+    adjust _ e@(LShared _ _) = e
+    adjust _ e@(LEvent _ _) = e
 
 -- 双分支测试编译
 compTest2 :: Label -> Lambda -> Lambda -> Lambda -> Code -> CompileM Code

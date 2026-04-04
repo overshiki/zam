@@ -19,7 +19,7 @@ TOOLSDIR=tools
 
 
 OBJS=interp.o misc.o stacks.o fix_code.o main.o fail.o signals.o debugcom.o \
-  freelist.o major_gc.o minor_gc.o memory.o alloc.o roots.o \
+  freelist.o major_gc.o minor_gc.o memory.o alloc.o roots.o trace.o \
   compare.o ints.o floats.o str.o io.o \
   extern.o externcp.o intern.o interncp.o \
   hash.o sys.o meta.o parsing.o lexing.o gc_ctrl.o
@@ -115,7 +115,8 @@ gc_ctrl.o: gc_ctrl.c alloc.h misc.h config.h config/m.h config/s.h mlvalues.h de
 hash.o: hash.c mlvalues.h config.h config/m.h config/s.h misc.h memory.h gc.h major_gc.h freelist.h minor_gc.h str.h
 intern.o: intern.c debugger.h misc.h config.h config/m.h config/s.h mlvalues.h fail.h gc.h intext.h io.h memory.h major_gc.h freelist.h minor_gc.h reverse.h
 interncp.o: interncp.c debugger.h misc.h config.h config/m.h config/s.h mlvalues.h fail.h gc.h intext.h io.h memory.h major_gc.h freelist.h minor_gc.h reverse.h
-interp.o: interp.c alloc.h misc.h config.h config/m.h config/s.h mlvalues.h debugger.h fail.h instruct.h memory.h gc.h major_gc.h freelist.h minor_gc.h prims.h signals.h stacks.h str.h unalignd.h debugcom.h jumptbl.h
+interp.o: interp.c alloc.h misc.h config.h config/m.h config/s.h mlvalues.h debugger.h fail.h instruct.h memory.h gc.h major_gc.h freelist.h minor_gc.h prims.h signals.h stacks.h str.h unalignd.h trace.h debugcom.h jumptbl.h
+trace.o: trace.c trace.h mlvalues.h stacks.h
 ints.o: ints.c alloc.h misc.h config.h config/m.h config/s.h mlvalues.h fail.h memory.h gc.h major_gc.h freelist.h minor_gc.h
 io.o: io.c alloc.h misc.h config.h config/m.h config/s.h mlvalues.h debugger.h fail.h io.h memory.h gc.h major_gc.h freelist.h minor_gc.h signals.h sys.h
 lexing.o: lexing.c mlvalues.h config.h config/m.h config/s.h misc.h stacks.h memory.h gc.h major_gc.h freelist.h minor_gc.h str.h

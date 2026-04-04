@@ -19,6 +19,7 @@ import qualified Data.Map as M
 import Data.Map (Map)
 import qualified Data.Vector as V
 import Data.Word
+import Numeric (showHex)
 
 import ZAM
 

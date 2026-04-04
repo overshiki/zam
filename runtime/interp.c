@@ -15,6 +15,7 @@
 #include "str.h"
 #include "unalignd.h"
 #include "debugcom.h"
+#include "trace.h"
 #ifdef HAS_UI
 #include "ui.h"
 #endif
@@ -212,6 +213,8 @@ value interprete(prog)
   initial_external_raise = external_raise;
   initial_rsp_offset = (char *) ret_stack_high - (char *) rsp;
 
+  trace_init(getenv("ZAM_TRACE"));
+
   if (setjmp(raise_buf.buf)) {
     c_roots_head = initial_c_roots_head;
     accu = exn_bucket;
@@ -255,10 +258,14 @@ value interprete(prog)
     Instruct(STOP):
       extern_asp = asp;
       extern_rsp = rsp;
+      TRACE_STATE("STOP", pc, accu, cache_size);
+      trace_close();
       external_raise = initial_external_raise;
       return accu;
       
     Instruct(CUR):
+      TRACE_PC(pc);
+      TRACE_PRIM("CUR");
       if (cache_size) heapify_env();
       Alloc_small(accu, Closure_wosize, Closure_tag);
       Env_val(accu) = env;
@@ -267,6 +274,10 @@ value interprete(prog)
       Next;
       
     Instruct(APPLY):
+    {
+      code_t target = Code_val(accu);
+      TRACE_APPLY(target);
+    }
     apply:
       push_ret_frame();
       retsp->pc = pc;
@@ -276,9 +287,11 @@ value interprete(prog)
       cache_size = 1;
       pc = Code_val(accu);
       env = Env_val(accu);
+      TRACE_STATE("APPLY", pc, accu, cache_size);
       goto check_stacks;
       
     Instruct(RETURN):
+      TRACE_RETURN(retsp->pc);
       if (*asp == MARK) {
 	rsp += cache_size;
 	asp++;
@@ -292,6 +305,7 @@ value interprete(prog)
       /* fall through APPTERM */
 
     Instruct(APPTERM):
+      TRACE_APPTERM(Code_val(accu));
     appterm:
       rsp += cache_size;
       *--rsp = *asp++;
@@ -364,6 +378,7 @@ value interprete(prog)
       goto appterm;
 
     Instruct(GRAB):
+      TRACE_GRAB();
       if (*asp != MARK) {
 	*--rsp = *asp++;
 	cache_size++;
