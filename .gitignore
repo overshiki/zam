@@ -55,3 +55,6 @@ Thumbs.db
 *.orig
 
 ref
+
+*.html
+devlog

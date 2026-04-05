@@ -89,15 +89,16 @@ testNestedLet = test "NESTED_LET" code 15
     -- Note: env is [newest, ..., oldest]
     -- After LET 10: env=[10]
     -- After LET 5: env=[5,10]
-    -- ACC0 gets 5, ADDINT computes 5+10=15
+    -- ACC0 gets 5, PUSH to stack, ACC1 gets 10, ADDINT computes 5+10=15
     code = bytecode
         [ 0, 10      -- CONSTBYTE 10
         , 64         -- LET
         , 0, 5       -- CONSTBYTE 5
         , 64         -- LET
         , 31         -- ACC0 (gets 5)
+        , 73         -- PUSH (push 5 to stack)
         , 32         -- ACC1 (gets 10)
-        , 82         -- ADDINT (5 + 10)
+        , 82         -- ADDINT (pop 5, add to 10 = 15)
         , 58         -- STOP
         ]
 
@@ -134,55 +135,57 @@ testEndLet = test "ENDLET" code 5
 testBranchIf :: IO Bool
 testBranchIf = test "BRANCHIF" code 100
   where
+    -- Offset calculation: target (8) - offset_field_pos (3) = 5
     code = bytecode
         [ 0, 1       -- CONSTBYTE 1 (true)
-        , 7, 3, 0    -- BRANCHIF 3 (jump over 3 bytes: CONSTBYTE 50, STOP)
-        , 0, 50      -- CONSTBYTE 50 (not taken)
-        , 58         -- STOP
-        , 0, 100     -- CONSTBYTE 100 (taken)
-        , 58         -- STOP
+        , 7, 5, 0    -- BRANCHIF 5 (jump over 5 bytes to position 8)
+        , 0, 50      -- CONSTBYTE 50 (not taken, at position 5)
+        , 58         -- STOP (at position 7)
+        , 0, 100     -- CONSTBYTE 100 (taken, at position 8)
+        , 58         -- STOP (at position 10)
         ]
 
 -- | Test BRANCHIFNOT
 testBranchIfNot :: IO Bool
 testBranchIfNot = test "BRANCHIFNOT" code 200
   where
+    -- Offset calculation: target (8) - offset_field_pos (3) = 5
     code = bytecode
         [ 0, 0       -- CONSTBYTE 0 (false)
-        , 8, 3, 0    -- BRANCHIFNOT 3 (jump over 3 bytes)
-        , 0, 50      -- CONSTBYTE 50 (not taken)
-        , 58         -- STOP
-        , 0, 200     -- CONSTBYTE 200 (taken)
-        , 58         -- STOP
+        , 8, 5, 0    -- BRANCHIFNOT 5 (jump over 5 bytes to position 8)
+        , 0, 50      -- CONSTBYTE 50 (not taken, at position 5)
+        , 58         -- STOP (at position 7)
+        , 0, 200     -- CONSTBYTE 200 (taken, at position 8)
+        , 58         -- STOP (at position 10)
         ]
 
--- | Simple loop using BRANCH (factorial-like)
+-- | Simple loop using BRANCH
+-- Counts down from 3 to 0 and returns 0
 testLoop :: IO Bool
-testLoop = test "LOOP" code 10
+testLoop = test "LOOP" code 0
   where
-    -- Simple counter loop: start at 0, increment 10 times
+    -- Simple countdown loop: while (n > 0) { n-- }
+    -- Tests: LET, PUSH, GTINT, BRANCHIFNOT, SUBINT, BRANCH
     code = bytecode
-        [ 0, 0       -- 0: CONSTBYTE 0 (counter)
-        , 64         -- 2: LET
-        , 0, 0       -- 3: CONSTBYTE 0 (accumulator)
-        , 64         -- 5: LET
-        -- loop:
-        , 32         -- 6: ACC1 (get counter)
-        , 0, 10      -- 7: CONSTBYTE 10
-        , 95         -- 9: LTINT (counter < 10)
-        , 8, 20, 0   -- 10: BRANCHIFNOT to exit
-        , 31         -- 13: ACC0 (get accumulator)
-        , 32         -- 14: ACC1 (get counter)
-        , 82         -- 15: ADDINT
-        , 64         -- 16: LET (new accumulator)
-        , 32         -- 17: ACC1 (get counter)
-        , 0, 1       -- 18: CONSTBYTE 1
-        , 82         -- 20: ADDINT (counter + 1)
-        , 64         -- 21: LET (new counter)
-        , 6, 6, 0    -- 22: BRANCH to loop
-        -- exit:
-        , 31         -- 25: ACC0 (get final accumulator)
-        , 58         -- 26: STOP
+        [ 0, 3       -- 0: CONSTBYTE 3 (counter = 3)
+        , 64         -- 2: LET (bind counter)
+        -- loop: (position 3)
+        , 31         -- 3: ACC0 (get counter)
+        , 73         -- 4: PUSH (push for comparison)
+        , 0, 0       -- 5: CONSTBYTE 0
+        , 96         -- 7: GTINT (counter > 0)
+        -- BRANCHIFNOT to exit: target=19, offset_field=9, offset=19-9=10
+        , 8, 10, 0   -- 8: BRANCHIFNOT 10 (to exit at position 19)
+        -- counter--
+        , 73         -- 11: PUSH (push counter)
+        , 0, 1       -- 12: CONSTBYTE 1
+        , 83         -- 14: SUBINT (counter - 1)
+        , 64         -- 15: LET (new counter)
+        -- BRANCH back to loop: target=3, offset_field=17, offset=3-17=-14
+        , 6, 242, 255 -- 16: BRANCH -14 (back to position 3; -14=0xFFF2, LE bytes 242,255)
+        -- exit: (position 19)
+        , 31         -- 19: ACC0 (get final counter = 0)
+        , 58         -- 20: STOP
         ]
 
 -- | Test PUSHMARK
