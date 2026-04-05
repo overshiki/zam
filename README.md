@@ -12,6 +12,18 @@ This project implements a compiler that translates ML source code into bytecode 
 - **Runtime**: Uses the original Caml Light 0.75 bytecode interpreter
 - **Verification**: Differential testing infrastructure comparing Haskell model vs C runtime
 
+### Background: The ZINC Abstract Machine
+
+This project is built on the foundation of the **ZINC Abstract Machine** (ZINC Is Not Caml), described in Xavier Leroy's seminal paper. For a comprehensive introduction to the ZINC ideology, design principles, and execution model, see:
+
+📄 **[doc/zinc.md](doc/zinc.md)** - *The ZINC Abstract Machine: A Portable Runtime System for ML*
+
+This document explains the core concepts behind the ZAM architecture, including:
+- The stack-based execution model with argument and return stacks
+- The environment model for closures and variable binding
+- The instruction set design philosophy
+- The compilation scheme from ML to ZAM bytecode
+
 ### Key Achievement 1: Renaissance of Caml Light 0.75 Heritage
 
 This project **connects a modern Haskell bytecode compiler to the original Caml Light 0.75 (CL75) runtime**, breathing new life into this historically significant piece of functional programming heritage.
