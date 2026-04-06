@@ -254,6 +254,13 @@ execute opcode = case opcode of
     98  -> execGeInt
     -- Stop
     58  -> execStop
+    -- C primitive calls
+    18  -> execCCall1
+    19  -> execCCall2
+    20  -> execCCall3
+    21  -> execCCall4
+    22  -> execCCall5
+    23  -> execCCallN
     _   -> throwError $ InvalidOpcode opcode
 
 -- ============================================================================
@@ -272,6 +279,12 @@ readByte = do
 
 readShort :: ZAM Int16
 readShort = do
+    lo <- readByte
+    hi <- readByte
+    return $ fromIntegral lo + (fromIntegral hi `shiftL` 8)
+
+readUShort :: ZAM Word16
+readUShort = do
     lo <- readByte
     hi <- readByte
     return $ fromIntegral lo + (fromIntegral hi `shiftL` 8)
@@ -329,21 +342,23 @@ setCacheValue n val = do
 -- Instruction Implementations
 -- ============================================================================
 
--- CONSTBYTE: push byte as tagged integer
+-- CONSTBYTE: load raw byte into accu (Caml Light semantics)
+-- The byte value is already the tagged integer representation
 execConstByte :: ZAM ()
 execConstByte = do
     pc <- gets zamPc
     b <- readByte
-    let val = valLong (fromIntegral b)
+    let val = Value (fromIntegral b)
     modify $ \s -> s { zamAccu = val }
     traceEvent $ TEPc (pc - 1)
     traceEvent $ TEPrim $ "CONSTBYTE " ++ show b
 
--- CONSTSHORT: push 16-bit signed int
+-- CONSTSHORT: load raw 16-bit value into accu (Caml Light semantics)
+-- The short value is already the tagged integer representation
 execConstShort :: ZAM ()
 execConstShort = do
     s <- readShort
-    let val = valLong (fromIntegral s)
+    let val = Value (fromIntegral s)
     modify $ \s' -> s' { zamAccu = val }
     traceEvent $ TEPrim $ "CONSTSHORT " ++ show s
 
@@ -1007,6 +1022,136 @@ execStop = do
     -- Set PC past end of code
     code <- gets zamCode
     modify $ \s -> s { zamPc = BS.length code }
+
+-- ============================================================================
+-- C Primitive Calls
+-- ============================================================================
+
+-- | C primitive table: maps primitive index to function
+-- This is a simplified version - full table would have all Caml Light primitives
+cPrimTable :: [(Word16, [Value] -> ZAM Value)]
+cPrimTable =
+    [ (0, \args -> return $ valLong 0)  -- Placeholder
+    -- output_int: prints integer to stdout, returns unit (0)
+    , (48, \args -> case args of
+          (val:_) -> do
+              let n = longVal val
+              traceEvent $ TEPrim $ "output_int " ++ show n
+              -- In real implementation, would output to channel
+              return $ valLong 0  -- Return unit
+          _ -> return $ valLong 0)
+    -- TODO: Add more primitives as needed
+    ]
+
+-- | Look up a C primitive by index
+lookupCPrim :: Word16 -> [Value] -> ZAM Value
+lookupCPrim idx args = case lookup idx cPrimTable of
+    Just f  -> f args
+    Nothing -> do
+        traceEvent $ TEError $ "Unknown C primitive: " ++ show idx
+        -- Return 0 for unknown primitives (graceful degradation)
+        return $ valLong 0
+
+-- C_CALL1: call C primitive with 1 argument (in accu)
+execCCall1 :: ZAM ()
+execCCall1 = do
+    idx <- readUShort
+    accu <- gets zamAccu
+    result <- lookupCPrim idx [accu]
+    modify $ \s -> s { zamAccu = result }
+    traceEvent $ TEPrim $ "C_CALL1 " ++ show idx ++ " -> " ++ show result
+
+-- C_CALL2: call C primitive with 2 arguments (accu + asp[0])
+execCCall2 :: ZAM ()
+execCCall2 = do
+    idx <- readUShort
+    accu <- gets zamAccu
+    asp <- gets zamAsp
+    (arg1, asp') <- case stackPop asp of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    result <- lookupCPrim idx [accu, arg1]
+    modify $ \s -> s { zamAccu = result, zamAsp = asp' }
+    traceEvent $ TEPrim $ "C_CALL2 " ++ show idx ++ " -> " ++ show result
+
+-- C_CALL3: call C primitive with 3 arguments (accu + asp[0..1])
+execCCall3 :: ZAM ()
+execCCall3 = do
+    idx <- readUShort
+    accu <- gets zamAccu
+    asp <- gets zamAsp
+    (arg1, asp1) <- case stackPop asp of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg2, asp2) <- case stackPop asp1 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    result <- lookupCPrim idx [accu, arg1, arg2]
+    modify $ \s -> s { zamAccu = result, zamAsp = asp2 }
+    traceEvent $ TEPrim $ "C_CALL3 " ++ show idx ++ " -> " ++ show result
+
+-- C_CALL4: call C primitive with 4 arguments (accu + asp[0..2])
+execCCall4 :: ZAM ()
+execCCall4 = do
+    idx <- readUShort
+    accu <- gets zamAccu
+    asp <- gets zamAsp
+    (arg1, asp1) <- case stackPop asp of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg2, asp2) <- case stackPop asp1 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg3, asp3) <- case stackPop asp2 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    result <- lookupCPrim idx [accu, arg1, arg2, arg3]
+    modify $ \s -> s { zamAccu = result, zamAsp = asp3 }
+    traceEvent $ TEPrim $ "C_CALL4 " ++ show idx ++ " -> " ++ show result
+
+-- C_CALL5: call C primitive with 5 arguments (accu + asp[0..3])
+execCCall5 :: ZAM ()
+execCCall5 = do
+    idx <- readUShort
+    accu <- gets zamAccu
+    asp <- gets zamAsp
+    (arg1, asp1) <- case stackPop asp of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg2, asp2) <- case stackPop asp1 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg3, asp3) <- case stackPop asp2 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    (arg4, asp4) <- case stackPop asp3 of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    result <- lookupCPrim idx [accu, arg1, arg2, arg3, arg4]
+    modify $ \s -> s { zamAccu = result, zamAsp = asp4 }
+    traceEvent $ TEPrim $ "C_CALL5 " ++ show idx ++ " -> " ++ show result
+
+-- C_CALLN: call C primitive with N arguments (read from byte, then asp[0..n-1])
+execCCallN :: ZAM ()
+execCCallN = do
+    n <- fromIntegral <$> readByte
+    idx <- readUShort
+    accu <- gets zamAccu
+    asp <- gets zamAsp
+    -- Pop n arguments from stack
+    (args, asp') <- popNArgs n [accu] asp
+    result <- lookupCPrim idx args
+    modify $ \s -> s { zamAccu = result, zamAsp = asp' }
+    traceEvent $ TEPrim $ "C_CALLN " ++ show n ++ " " ++ show idx ++ " -> " ++ show result
+
+-- Helper to pop N arguments from stack
+popNArgs :: Int -> [Value] -> Stack Value -> ZAM ([Value], Stack Value)
+popNArgs 0 acc stack = return (reverse acc, stack)
+popNArgs k acc stack = do
+    (arg, stack') <- case stackPop stack of
+        Right x  -> return x
+        Left err -> throwError $ StackError err
+    popNArgs (k-1) (arg : acc) stack'
 
 -- ============================================================================
 -- Stack Management
