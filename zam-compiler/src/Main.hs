@@ -42,18 +42,18 @@ runExamples :: IO ()
 runExamples = do
     -- Example 1: let x = 1 in x + 2
     putStrLn "Running example1 (let x = 1 in x + 2)..."
-    compileToFile "example1.byt" example1
-    runBytecode "example1.byt"
+    compileToFile "test-suite/fixtures/example1.byt" example1
+    runBytecode "test-suite/fixtures/example1.byt"
     
     -- Example 2: if true then 1 else 2
     putStrLn "Running example2 (if true then 1 else 2)..."
-    compileToFile "example2.byt" example2
-    runBytecode "example2.byt"
+    compileToFile "test-suite/fixtures/example2.byt" example2
+    runBytecode "test-suite/fixtures/example2.byt"
     
     -- Factorial
     putStrLn "Running factorial..."
-    compileToFile "factorial.byt" factorial
-    runBytecode "factorial.byt"
+    compileToFile "test-suite/fixtures/factorial.byt" factorial
+    runBytecode "test-suite/fixtures/factorial.byt"
 
 main :: IO ()
 main = do

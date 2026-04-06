@@ -1,0 +1,7 @@
+[workspace]
+members = ["zam-runtime-rust"]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["ZAM Team"]
+edition = "2021"

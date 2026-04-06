@@ -27,7 +27,7 @@ usage() {
     echo "  -h, --help         Show this help"
     echo ""
     echo "Examples:"
-    echo "  $0 factorial.byt                    # Test bytecode 100 times"
+    echo "  $0 test-suite/fixtures/factorial.byt                    # Test bytecode 100 times"
     echo "  $0 -n 50 -r c data/factorial.ml    # Test C runtime only, 50 runs"
     echo "  $0 -c -n 30 data/factorial.ml      # Recompile and test 30 times"
 }

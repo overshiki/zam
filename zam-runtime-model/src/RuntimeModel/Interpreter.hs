@@ -608,7 +608,7 @@ execClosure = do
     heap <- gets zamHeap
     cacheSize <- gets zamCacheSize
     
-    let targetAddr = fromIntegral pc + fromIntegral offset
+    let targetAddr = fromIntegral pc + fromIntegral offset - 2
     
     -- Get cached values from environment (first 'cacheSize' elements)
     let (cacheValues, restEnv) = splitAt cacheSize env

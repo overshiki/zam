@@ -3,7 +3,7 @@
 # Measures execution time with timeout handling
 
 ITERATIONS=${1:-50}
-TEST_FILE=${2:-"factorial.byt"}
+TEST_FILE=${2:-"test-suite/fixtures/factorial.byt"}
 
 echo "Performance Measurement: $TEST_FILE"
 echo "Iterations: $ITERATIONS"

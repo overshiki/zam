@@ -24,9 +24,9 @@ echo ""
 
 # Test files
 TEST_FILES=(
-    "factorial.byt"
+    "test-suite/fixtures/factorial.byt"
     "data/factorial.ml.byt"
-    "example1.byt"
+    "test-suite/fixtures/example1.byt"
 )
 
 # Build tools first

@@ -1,0 +1,44 @@
+cabal-version:      3.12
+name:               zam-runtime-model
+version:            0.1.0.0
+synopsis:           Haskell model of the ZINC Abstract Machine runtime
+description:
+  A reference implementation of the Caml Light ZAM runtime in Haskell,
+  suitable for differential testing, verification, and teaching.
+  Provides a complete interpreter with value representation, heap management,
+  stack operations, and full opcode dispatch.
+
+license:            MIT
+author:             ZAM Team
+maintainer:         le.niu@hotmail.com
+copyright:          (c) 2026 ZAM Team
+category:           Language
+build-type:         Simple
+
+common warnings
+    ghc-options: -Wall
+
+library
+    import:           warnings
+    exposed-modules:  RuntimeModel
+                      RuntimeModel.Values
+                      RuntimeModel.Stacks
+                      RuntimeModel.Heap
+                      RuntimeModel.Interpreter
+    build-depends:    base ^>=4.18.3.0,
+                      bytestring,
+                      containers,
+                      mtl,
+                      binary
+    hs-source-dirs:   src
+    default-language: Haskell2010
+
+test-suite runtime-tests
+    import:           warnings
+    type:             exitcode-stdio-1.0
+    main-is:          SimpleTests.hs
+    build-depends:    base ^>=4.18.3.0,
+                      bytestring,
+                      zam-runtime-model
+    hs-source-dirs:   test
+    default-language: Haskell2010

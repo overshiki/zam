@@ -3,7 +3,7 @@
 
 set -e
 
-TEST_FILE="${1:-example1.byt}"
+TEST_FILE="${1:-test-suite/fixtures/example1.byt}"
 HS_TRACE="/tmp/haskell.trace"
 C_TRACE="/tmp/c.trace"
 

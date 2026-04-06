@@ -77,7 +77,7 @@ cabal run zam data/factorial.ml
 
 ```bash
 # Verify compiler correctness by comparing Haskell model vs C runtime
-./test-runtime/run-diff-test.sh data/factorial.ml.byt
+test-suite/run-diff-test.sh data/factorial.ml.byt
 ```
 
 ## Supported Language Features
@@ -199,11 +199,11 @@ Compares execution traces between the Haskell model and C runtime to verify they
 
 ```bash
 # Run differential test on a bytecode file
-./test-runtime/run-diff-test.sh data/factorial.ml.byt
+test-suite/run-diff-test.sh data/factorial.ml.byt
 
 # Or test with simple examples
-./test-runtime/run-diff-test.sh example1.byt
-./test-runtime/run-diff-test.sh factorial.byt
+test-suite/run-diff-test.sh test-suite/fixtures/example1.byt
+test-suite/run-diff-test.sh test-suite/fixtures/factorial.byt
 ```
 
 **How it works:**
@@ -214,9 +214,9 @@ Compares execution traces between the Haskell model and C runtime to verify they
 **Test files:**
 | File | Description |
 |------|-------------|
-| `example1.byt` | Simple: `let x = 3 in x + 5` |
-| `example2.byt` | Arithmetic test |
-| `factorial.byt` | Recursive function test |
+| `test-suite/fixtures/example1.byt` | Simple: `let x = 3 in x + 5` |
+| `test-suite/fixtures/example2.byt` | Arithmetic test |
+| `test-suite/fixtures/factorial.byt` | Recursive function test |
 | `data/factorial.ml.byt` | Full factorial compilation |
 
 ### 3. Manual Testing with Haskell Model
@@ -258,9 +258,9 @@ These are pre-compiled bytecode files for testing the runtime:
 
 | File | Source | Description |
 |------|--------|-------------|
-| `example1.byt` | Hand-written | Simple arithmetic test |
-| `example2.byt` | Hand-written | Branching test |
-| `factorial.byt` | Hand-written | Recursive function |
+| `test-suite/fixtures/example1.byt` | Hand-written | Simple arithmetic test |
+| `test-suite/fixtures/example2.byt` | Hand-written | Branching test |
+| `test-suite/fixtures/factorial.byt` | Hand-written | Recursive function |
 | `data/*.byt` | Compiled from .ml | Compiler output tests |
 
 ### ML Source Files (.ml)
@@ -366,8 +366,8 @@ Current status: **All tests pass with 100% trace match**
 
 | Test | Description | Status |
 |------|-------------|--------|
-| `example1.byt` | Simple arithmetic: `3 + 5 = 8` | ✅ PASS |
-| `factorial.byt` | Recursive factorial (step-3) | ✅ PASS |
+| `test-suite/fixtures/example1.byt` | Simple arithmetic: `3 + 5 = 8` | ✅ PASS |
+| `test-suite/fixtures/factorial.byt` | Recursive factorial (step-3) | ✅ PASS |
 | `data/factorial.ml.byt` | Full compiled factorial | ✅ PASS |
 
 **Trace Match Rate:** 100% for matching events (pointer values differ but are normalized)

@@ -1,0 +1,35 @@
+cabal-version:      3.12
+name:               zam-compiler
+version:            0.1.0.0
+synopsis:           ML-to-ZAM bytecode compiler
+description:
+  A compiler for a subset of ML targeting the ZINC Abstract Machine.
+  Produces Caml Light compatible bytecode (.byt files).
+
+license:            MIT
+author:             ZAM Team
+maintainer:         le.niu@hotmail.com
+copyright:          (c) 2026 ZAM Team
+category:           Language
+build-type:         Simple
+
+common warnings
+    ghc-options: -Wall
+
+executable zam
+    import:           warnings
+    main-is:          Main.hs
+    other-modules:    ZAM
+                      Emit
+                      Lexer
+                      Parser
+    build-depends:    base ^>=4.18.3.0,
+                      zam-runtime-model,
+                      bytestring,
+                      binary,
+                      mtl,
+                      containers,
+                      vector,
+                      process
+    hs-source-dirs:   src
+    default-language: Haskell2010

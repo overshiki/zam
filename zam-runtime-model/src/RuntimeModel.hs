@@ -15,7 +15,7 @@ This module provides an executable specification of the ZINC Abstract Machine
 Example usage:
 
 >>> import qualified Data.ByteString as BS
->>> code <- BS.readFile "factorial.byt"
+>>> code <- BS.readFile "test-suite/fixtures/factorial.byt"
 >>> let result = runZAM defaultConfig code (runUntilStop >> getResult)
 >>> result
 Right (I#120)

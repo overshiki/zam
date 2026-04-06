@@ -12,7 +12,7 @@ import System.Exit
 main :: IO ()
 main = do
     args <- getArgs
-    let testFile = if null args then "example1.byt" else head args
+    let testFile = if null args then "test-suite/fixtures/example1.byt" else head args
     
     putStrLn $ "Differential Test: " ++ testFile
     putStrLn "=========================================="
