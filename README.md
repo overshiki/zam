@@ -489,17 +489,9 @@ The Haskell model produces the mathematically correct result in all 10 cases.
 
 ---
 
-## Publishing
+## AI Usage
 
-This project is organized as a monorepo with independently publishable packages:
-
-| Package | Registry | Build |
-|---------|----------|-------|
-| `zam-runtime-model` | Hackage | `cabal sdist zam-runtime-model/` |
-| `zam-compiler` | Hackage | `cabal sdist zam-compiler/` |
-| `zamrun` | crates.io | `cargo publish -p zamrun` |
-
-See `cabal.project` and `Cargo.toml` for workspace configuration.
+This project was developed through a collaborative human-AI workflow. See [AI_USAGE.md](AI_USAGE.md) for details on the division of responsibilities between human and AI contributors.
 
 ---
 
