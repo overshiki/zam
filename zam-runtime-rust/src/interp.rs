@@ -281,8 +281,9 @@ impl ZAM {
         if self.trace_enabled {
             eprintln!("TELet {:?}", self.accu);
         }
-        // Simply push accu onto the environment
-        self.env.push(self.accu);
+        // Prepend accu to the environment (Caml Light semantics:
+        // new bindings are at index 0, so ACC0 gets the most recent)
+        self.env.insert(0, self.accu);
         Ok(())
     }
 

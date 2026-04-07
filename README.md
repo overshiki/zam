@@ -461,7 +461,7 @@ This approach successfully identified and helped fix several bugs:
 
 #### Test Results
 
-Current status: **7/10 test files match across Haskell and Rust runtimes** (fresh run)
+Current status: **10/10 test files match across Haskell and Rust runtimes** ✅ (fresh run)
 
 | Test | Description | Haskell | C | Rust | H≈R |
 |------|-------------|---------|---|------|-----|
@@ -471,21 +471,14 @@ Current status: **7/10 test files match across Haskell and Rust runtimes** (fres
 | `data/factorial.ml.byt` | Compiled ML factorial | I#120 | (silent) | I#120 | ✅ |
 | `data/test_simple_calle.ml.byt` | C primitive call | I#0 | fail | I#0 | ✅ |
 | `data/power.ml.byt` | Recursive power | I#1024 | (silent) | I#1024 | ✅ |
-| `data/arith.ml.byt` | Mixed arithmetic | **I#16** ✓ | (silent) | I#23 | ❌ |
-| `data/ifelse.ml.byt` | Conditional | **I#42** ✓ | (silent) | I#0 | ❌ |
-| `data/compare.ml.byt` | Comparison | **I#0** ✓ | (silent) | I#1 | ❌ |
+| `data/arith.ml.byt` | Mixed arithmetic | I#16 | (silent) | I#16 | ✅ |
+| `data/ifelse.ml.byt` | Conditional | I#42 | (silent) | I#42 | ✅ |
+| `data/compare.ml.byt` | Comparison | I#0 | (silent) | I#0 | ✅ |
 | `data/fun.ml.byt` | Function application | I#11 | (silent) | I#11 | ✅ |
 
 **C runtime notes:**
 - Simple programs: exits successfully but produces no output
 - Recursive programs (`factorial.byt`, `test_simple_calle.ml.byt`): crashes (known Caml Light 0.75 instability)
-
-**3 mismatches are Rust runtime bugs** (deterministic, under investigation):
-- `arith.ml.byt`: expected `16` (10 + 3×2), Rust gives `23`
-- `ifelse.ml.byt`: expected `42` (5 < 10 → 42), Rust gives `0`
-- `compare.ml.byt`: expected `0` (5 ≥ 10 → 0), Rust gives `1`
-
-The Haskell model produces the mathematically correct result in all 10 cases.
 
 ---
 

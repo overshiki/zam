@@ -99,3 +99,4 @@ All AI-generated code was reviewed by the human developer. Critical bugs in both
 - The CONSTBYTE semantics mismatch was identified by human analysis of differential test results
 - The CUR offset bug was found through trace comparison
 - Rust runtime bugs were identified by comparing Haskell (correct) vs Rust (incorrect) outputs
+- The Rust `LET` environment-binding-order bug was diagnosed by the human through analysis of three differential test failures (`arith.ml`, `ifelse.ml`, `compare.ml`), pinpointing the root cause: Rust was appending to the environment (`push`) while Caml Light/Haskell prepend (`accu : env`), reversing `ACCn` indices

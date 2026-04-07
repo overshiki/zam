@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Haskell runtime CONSTBYTE/CONSTSHORT semantics** — Changed from re-encoding (`valLong`) to raw load (`Value`), aligning Haskell with Caml Light semantics. This fixes wrong results on all compiled `.byt` files (e.g., factorial went from I#2640 to correct I#120).
 - **Haskell runtime CUR offset calculation** — Fixed off-by-2 error in closure code address computation (`pc + offset` → `pc + offset - 2`). This fixes function application results (e.g., `fun.ml` went from I#1045 to correct I#11).
 - **Haskell hand-crafted test constants** — Rewrote `SimpleTests.hs` and `TestBranch.hs` to use Caml Light tagged integer encoding (`camlInt` helper with `n * 2 + 1`). Fixed `shortBytes` bug (`shiftL` → `shiftR`).
+- **Rust runtime `LET` environment binding order** — Fixed `env.push(accu)` (appends) to `env.insert(0, accu)` (prepends) in `zam-runtime-rust/src/interp.rs`. This fixes `ACCn` instruction indexing, resolving wrong results on `arith.ml` (23→16), `ifelse.ml` (0→42), and `compare.ml` (1→0). Differential test now 10/10 match.
 
 ### Changed
 
-- **Differential testing report updated** — All 10 test files now produce correct results in Haskell. Identified 3 deterministic bugs in Rust runtime (`arith.ml`, `ifelse.ml`, `compare.ml`).
+- **Differential testing report updated** — All 10 test files now produce correct results in Haskell. Identified 3 deterministic bugs in Rust runtime (`arith.ml`, `ifelse.ml`, `compare.ml`), later confirmed as a single `LET` environment-binding-order bug and fixed.
 
 ## [0.1.0.0] — 2026-04-05
 
