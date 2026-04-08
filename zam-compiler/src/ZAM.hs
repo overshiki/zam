@@ -364,7 +364,10 @@ compExpr staticFail (LLet args body) code = do
     let go [] = compExpr staticFail body code1
         go (exp:rest) = do
             restCode <- go rest
-            compExpr staticFail exp (KLet : restCode)
+            -- Adjust variable indices: RHS expressions should not see the
+            -- current let binding as active yet (it hasn't been pushed)
+            let adjustedExp = adjustVars exp (KLet : restCode)
+            compExpr staticFail adjustedExp (KLet : restCode)
     go args
 
 -- 单递归 let
