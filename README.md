@@ -11,8 +11,6 @@ This project implements:
 - **C Runtime** (`zam-runtime-c`): Original Caml Light 0.75 bytecode interpreter (reference)
 
 Features:
-- **Lexical Analysis**: Tokenizes ML source code (keywords, identifiers, operators)
-- **Parsing**: Recursive descent parser with proper variable scoping and operator precedence
 - **Code Generation**: Emits Caml Light-compatible bytecode
 - **Verification**: Differential testing across all three runtimes
 
@@ -219,8 +217,6 @@ zam/
 │   ├── zinc.md                # ZAM architecture overview
 │   ├── differential-test.md   # Differential testing guide
 │   └── impl.md                # Implementation notes
-│
-└── devlog/                    # Internal development log (gitignored)
 ```
 
 ---
@@ -408,10 +404,6 @@ The compiler follows the ZINC (ZINC Is Not Caml) abstract machine design:
 ### Differential Testing Architecture
 
 The project includes a unique verification approach using a Haskell runtime model to find bugs through differential testing:
-
-#### Why a Haskell Runtime Model?
-
-The original Caml Light 0.75 runtime is vintage code with occasional stability issues (intermittent segfaults with recursive functions). To verify that our compiler generates **correct bytecode** independent of C runtime stability issues, we built:
 
 1. **Haskell Runtime Model** (`zam-runtime-model/`): A clean-room implementation of the ZAM interpreter in Haskell
 2. **Rust Runtime** (`zam-runtime-rust/`): A memory-safe, high-performance implementation in Rust
