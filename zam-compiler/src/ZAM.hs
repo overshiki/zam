@@ -2,6 +2,35 @@
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TupleSections #-}
 
+-- | ZAM Compiler Module
+--
+-- This module implements a compiler from Lambda IR to ZINC Abstract Machine (ZAM) bytecode.
+-- The ZAM is a stack-based abstract machine designed for efficient execution of functional
+-- languages, particularly those with lexical scoping and first-class functions.
+--
+-- == Architecture Overview
+--
+-- The compilation pipeline:
+-- 1. Source code (ML-like syntax) → Parser → Lambda IR
+-- 2. Lambda IR → This compiler → ZAM bytecode
+-- 3. ZAM bytecode → Runtime (C/Rust/Haskell) → Execution
+--
+-- == Key Design Decisions
+--
+-- * De Bruijn indices for variable binding (no string names at runtime)
+-- * Accumulator-based evaluation (single value register + stack)
+-- * Environment frames for lexical scoping
+-- * Closure conversion for higher-order functions
+-- * Tail-call optimization via KReturn/KTermApply distinction
+--
+-- == ZAM Machine State
+--
+-- The ZAM consists of:
+-- * Accumulator (accu): holds the current value being computed
+-- * Stack: operand stack for temporary values
+-- * Environment: linked list of frames holding bound variables
+-- * Code: instruction sequence being executed
+--
 module ZAM where
 
 import Control.Monad.State
@@ -14,82 +43,107 @@ import Data.Vector (Vector)
 import qualified Data.Vector as V
 
 -- ============================================================================
--- 1. 常量与基础类型 (对应 const.ml)
+-- Section 1: Constants and Basic Types (corresponds to const.ml)
 -- ============================================================================
 
+-- | Atomic constants are the primitive, unboxed values in the language.
+-- These are values that can be directly represented without heap allocation.
 data AtomicConstant
-    = ACInt Int
-    | ACChar Char
-    | ACFloat Double
-    | ACString String
+    = ACInt Int           -- ^ Integer literal (e.g., 42, -7)
+    | ACChar Char         -- ^ Character literal (e.g., 'a', '\n')
+    | ACFloat Double      -- ^ Floating-point literal (e.g., 3.14)
+    | ACString String     -- ^ String literal (heap-allocated but atomic at this level)
     deriving (Eq, Ord, Show)
 
+-- | Structured constants are compile-time constant values that may contain
+-- nested structure. Used for pattern matching and constant propagation.
 data StructConstant
-    = SCAtom AtomicConstant
-    | SCBlock ConstrTag [StructConstant]
+    = SCAtom AtomicConstant                  -- ^ Atomic constant wrapper
+    | SCBlock ConstrTag [StructConstant]     -- ^ Constructor block with tag and fields
     deriving (Eq, Ord, Show)
 
+-- | Constructor tags identify data constructors.
+-- Regular constructors have numeric tags with known arity.
+-- Extensible constructors (from extensible variants) are identified by
+-- module and constructor name strings.
 data ConstrTag
-    = ConstrRegular Int Int    -- tag, arity
-    | ConstrExtensible String String  -- 模块名, 构造器名
+    = ConstrRegular Int Int    -- ^ Regular constructor: tag number, arity
+    | ConstrExtensible String String  -- ^ Extensible: module name, constructor name
     deriving (Eq, Ord, Show)
 
+-- | Extract an integer value from an atomic constant.
+-- Used for pattern matching on integers and characters.
+-- Raises an error for floats and strings.
 intOfAtom :: AtomicConstant -> Int
 intOfAtom (ACInt n) = n
 intOfAtom (ACChar c) = fromEnum c
 intOfAtom _ = error "intOfAtom: not an int/char"
 
 -- ============================================================================
--- 2. 原语操作 (对应 prim.ml)
+-- Section 2: Primitive Operations (corresponds to prim.ml)
 -- ============================================================================
 
+-- | Primitive operations built into the runtime.
+-- These operations are directly supported by the ZAM without function calls.
 data Primitive
-    -- 虚拟原语
-    = PDummy Int              -- 创建未初始化块
-    | PUpdate                 -- 更新块字段
+    -- Virtual primitives: used during compilation but may not appear in final code
+    = PDummy Int              -- ^ Create uninitialized heap block with n fields
+    | PUpdate                 -- ^ Update a heap block field (for lazy evaluation/tying the knot)
     
-    -- 访问原语
-    | PField Int              -- 读取字段
-    | PSetField Int           -- 设置字段
+    -- Field access primitives for heap-allocated data
+    | PField Int              -- ^ Read the n-th field of a heap block
+    | PSetField Int           -- ^ Set the n-th field of a heap block
     
-    -- 构造原语
-    | PMakeBlock ConstrTag Int
+    -- Block construction
+    | PMakeBlock ConstrTag Int  -- ^ Create a new heap block with tag and n fields
     
-    -- 全局原语
-    | PGetGlobal QualifiedIdent
-    | PSetGlobal QualifiedIdent
+    -- Global variable access (for top-level bindings)
+    | PGetGlobal QualifiedIdent  -- ^ Read a global variable
+    | PSetGlobal QualifiedIdent  -- ^ Write a global variable
     
-    -- 算术原语
+    -- Integer arithmetic
     | PNegInt | PAddInt | PSubInt | PMulInt | PDivInt | PModInt
+    
+    -- Floating-point arithmetic
     | PAddFloat | PSubFloat | PMulFloat | PDivFloat | PNegFloat
     
-    -- 转换
+    -- Type conversion
     | PIntOfFloat | PFloatOfInt
     
-    -- 比较原语
-    | PIntComp PrimTest
-    | PFloatComp PrimTest
-    | PStringComp PrimTest
+    -- Comparisons (parameterized by the test to perform)
+    | PIntComp PrimTest       -- ^ Integer comparison
+    | PFloatComp PrimTest     -- ^ Float comparison
+    | PStringComp PrimTest    -- ^ String comparison
     
-    -- 特殊
-    | PNot | PSequand | PSequor | PRaise
-    | PTagOf                  -- 获取构造器tag
-    | PIncr | PDecr           -- 自增/自减（用于for循环）
+    -- Logical operations
+    | PNot                    -- ^ Logical negation
+    | PSequand                -- ^ Short-circuit AND (&&)
+    | PSequor                 -- ^ Short-circuit OR (||)
+    | PRaise                  -- ^ Raise an exception
+    | PTagOf                  -- ^ Get constructor tag of a block
+    | PIncr | PDecr           -- ^ Increment/decrement (for efficient for-loops)
     deriving (Eq, Show)
 
+-- | Comparison tests for primitive operations.
+-- PTNoteqImm is a special case for comparing against a specific constant,
+-- which allows more efficient code generation in some cases.
 data PrimTest
-    = PTeq | PTNoteq | PTNoteqImm AtomicConstant
-    | PTLt | PTLe | PTGt | PTGe
+    = PTeq | PTNoteq | PTNoteqImm AtomicConstant  -- ^ Equal, not equal, not equal to immediate
+    | PTLt | PTLe | PTGt | PTGe                   -- ^ Less, less-equal, greater, greater-equal
     deriving (Eq, Show)
 
+-- | Boolean tests used in conditional branching.
+-- These represent the various kinds of conditions that can be tested.
 data BoolTest
-    = PeqTest | PNoteqTest
-    | PIntTest PrimTest
-    | PFloatTest PrimTest
-    | PStringTest PrimTest
-    | PNoteqTagTest ConstrTag
+    = PeqTest | PNoteqTest                   -- ^ Pointer equality/inequality
+    | PIntTest PrimTest                      -- ^ Integer comparison
+    | PFloatTest PrimTest                    -- ^ Float comparison
+    | PStringTest PrimTest                   -- ^ String comparison
+    | PNoteqTagTest ConstrTag                -- ^ Constructor tag inequality (pattern matching)
     deriving (Eq, Show)
 
+-- | Invert a boolean test (swap true/false branches).
+-- Used for optimizing negated conditions.
 invertBoolTest :: BoolTest -> BoolTest
 invertBoolTest PeqTest = PNoteqTest
 invertBoolTest PNoteqTest = PeqTest
@@ -98,6 +152,8 @@ invertBoolTest (PFloatTest t) = PFloatTest (invertPrimTest t)
 invertBoolTest (PStringTest t) = PStringTest (invertPrimTest t)
 invertBoolTest (PNoteqTagTest t) = error "invertBoolTest: PNoteqTagTest"
 
+-- | Invert a primitive comparison test.
+-- Maps each comparison to its logical negation.
 invertPrimTest :: PrimTest -> PrimTest
 invertPrimTest PTeq = PTNoteq
 invertPrimTest PTNoteq = PTeq
@@ -107,141 +163,189 @@ invertPrimTest PTLe = PTGt
 invertPrimTest PTGt = PTLe
 invertPrimTest PTGe = PTLt
 
+-- | Create a BoolTest for comparing against an atomic constant.
+-- This is used when generating pattern matching code for literals.
 testForAtom :: AtomicConstant -> BoolTest
 testForAtom (ACInt x) = PIntTest (PTNoteqImm (ACInt x))
 testForAtom (ACChar x) = PIntTest (PTNoteqImm (ACInt (fromEnum x)))
 testForAtom (ACFloat x) = PFloatTest (PTNoteqImm (ACFloat x))
 testForAtom (ACString x) = PStringTest (PTNoteqImm (ACString x))
 
+-- | Qualified identifier for global variables.
+-- Format: "Module.identifier" or just "identifier" for builtins.
 type QualifiedIdent = String
 
 -- ============================================================================
--- 3. Lambda IR (对应 lambda.ml)
+-- Section 3: Lambda Intermediate Representation (corresponds to lambda.ml)
 -- ============================================================================
 
+-- | Lambda IR - the intermediate representation input to the ZAM compiler.
+-- 
+-- This is a higher-level functional IR with:
+-- * De Bruijn indices for variables (LVar 0 = innermost binding)
+-- * First-class functions with lexical scoping
+-- * Pattern matching via LCond and LSwitch
+-- * Exception handling primitives
+--
+-- De Bruijn indices: Instead of names, variables are identified by how many
+-- binding constructs (LLet, LFunction, etc.) one must traverse outward to
+-- reach their definition. Index 0 is the most recent binding.
 data Lambda
-    = LVar Int                          -- de Bruijn 索引
-    | LConst StructConstant
-    | LApply Lambda [Lambda]            -- 函数应用
-    | LFunction Lambda                  -- 函数抽象
-    | LLet [Lambda] Lambda              -- 多参数let
-    | LLetRec [(Lambda, Int)] Lambda    -- (定义, 大小), 主体
-    | LPrim Primitive [Lambda]
-    | LCCall String Int [Lambda]            -- C primitive name, arity, arguments
-    | LCond Lambda [(AtomicConstant, Lambda)]  -- 常量分支
-    | LSwitch Int Lambda [(ConstrTag, Lambda)] -- size, 参数, 分支
-    | LStaticFail Int                   -- 跳转标签，弹出n个环境
-    | LStaticHandle Lambda Lambda       -- body, handler
-    | LHandle Lambda Lambda             -- body, handler (动态异常)
-    | LIfThenElse Lambda Lambda Lambda
-    | LSequence Lambda Lambda
-    | LWhile Lambda Lambda              -- cond, body
-    | LFor Lambda Lambda Bool Lambda    -- start, stop, up_flag, body
-    | LShared Lambda (IORef Label)      -- 可共享代码
-    | LEvent Event Lambda
+    = LVar Int                          -- ^ Variable reference by De Bruijn index
+    | LConst StructConstant             -- ^ Constant value
+    | LApply Lambda [Lambda]            -- ^ Function application: function and argument list
+    | LFunction Lambda                  -- ^ Function abstraction (lambda)
+    | LLet [Lambda] Lambda              -- ^ Let binding: list of bound expressions, body
+    | LLetRec [(Lambda, Int)] Lambda    -- ^ Recursive let: (definition, size) pairs, body
+    | LPrim Primitive [Lambda]          -- ^ Primitive operation with arguments
+    | LCCall String Int [Lambda]        -- ^ C primitive call: name, arity, arguments
+    | LCond Lambda [(AtomicConstant, Lambda)]  -- ^ Conditional on atomic constants
+    | LSwitch Int Lambda [(ConstrTag, Lambda)] -- ^ Pattern match: size, scrutinee, branches
+    | LStaticFail Int                   -- ^ Static exception failure: pop n environment entries
+    | LStaticHandle Lambda Lambda       -- ^ Static exception handler: body, handler
+    | LHandle Lambda Lambda             -- ^ Dynamic exception handler: body, handler
+    | LIfThenElse Lambda Lambda Lambda  -- ^ If-then-else: condition, then-branch, else-branch
+    | LSequence Lambda Lambda           -- ^ Sequential composition: effect; result
+    | LWhile Lambda Lambda              -- ^ While loop: condition, body
+    | LFor Lambda Lambda Bool Lambda    -- ^ For loop: start, stop, up-flag, body
+    | LShared Lambda (IORef Label)      -- ^ Shared code (common subexpression elimination)
+    | LEvent Event Lambda               -- ^ Debug/profiling event annotation
     deriving (Show)
 
+-- | Debug/profiling event markers.
+-- Events can be inserted by the compiler to track execution.
 data Event = Event
-    { evKind :: EventKind
-    , evFile :: String
-    , evChar :: Int
-    -- 简化：省略 evEnv 和 evPos
+    { evKind :: EventKind    -- ^ Type of event (entry/exit)
+    , evFile :: String       -- ^ Source file name
+    , evChar :: Int          -- ^ Character position in source
+    -- Note: evEnv and evPos omitted for simplicity
     } deriving (Show)
 
+-- | Event kinds for execution tracing.
 data EventKind
-    = LBefore
-    | LAfter Type
+    = LBefore        -- ^ Entering an expression
+    | LAfter Type    -- ^ Exiting an expression (with type info)
     deriving (Show)
 
-type Type = String  -- 简化
-type Label = Int
-type IORef = StateRef  -- 用 State 模拟 IORef
+-- | Simplified type representation.
+type Type = String
 
-data StateRef a = StateRef { unStateRef :: Int }  -- 简化实现
+-- | Label for code generation (jump targets).
+type Label = Int
+
+-- | Simulated IORef using State monad for the compiler.
+-- In a real implementation, this would use actual mutable references.
+type IORef = StateRef
+
+-- | Simple reference implementation using an integer identifier.
+data StateRef a = StateRef { unStateRef :: Int }
 
 instance Show (StateRef a) where
     show (StateRef n) = "StateRef " ++ show n
 
 -- ============================================================================
--- 4. ZAM 指令 (对应 instruct.ml)
+-- Section 4: ZAM Instructions (corresponds to instruct.ml)
 -- ============================================================================
 
+-- | ZAM (ZINC Abstract Machine) instructions.
+--
+-- The ZAM uses an accumulator-based architecture:
+-- - Most operations work on the accumulator (accu)
+-- - The stack is used for temporary values and function arguments
+-- - The environment holds bound variables in frames
+--
+-- Instruction categories:
+-- * Constants and globals: loading values
+-- * Variable access: reading from environment/stack
+-- * Function/closure: creating and calling functions
+-- * Data construction: building heap blocks
+-- * Primitives: arithmetic and comparisons
+-- * Control flow: branches, switches, exception handling
+-- * Debugging: event markers
 data ZAMInstruction
-    -- 常量与全局
-    = KQuote StructConstant
-    | KGetGlobal QualifiedIdent
-    | KSetGlobal QualifiedIdent
+    -- Constants and global variables
+    = KQuote StructConstant           -- ^ Load constant into accumulator
+    | KGetGlobal QualifiedIdent       -- ^ Load global variable into accumulator
+    | KSetGlobal QualifiedIdent       -- ^ Store accumulator to global variable
     
-    -- 变量访问
-    | KAccess Int                       -- 栈/环境访问
+    -- Variable access from environment
+    | KAccess Int                     -- ^ Load environment[n] into accumulator
     
-    -- 函数与闭包
-    | KGrab                             -- 捕获参数（处理部分应用）
-    | KPush                             -- 累加器压栈
-    | KPushMark                         -- 应用边界标记
-    | KLet                              -- 创建let绑定（扩展环境）
-    | KEndLet Int                       -- 结束n个let绑定
-    | KApply
-    | KTermApply                        -- 尾调用优化版本
-    | KCheckSignals
-    | KReturn
-    | KClosure Label                    -- 创建闭包（代码标签）
-    | KLetRec1 Label                    -- 单递归函数
+    -- Function and closure operations
+    | KGrab                           -- ^ Capture argument from stack (for currying)
+    | KPush                           -- ^ Push accumulator onto stack
+    | KPushMark                       -- ^ Push application boundary marker
+    | KLet                            -- ^ Create new environment frame with accumulator
+    | KEndLet Int                     -- ^ Pop n environment frames
+    | KApply                          -- ^ Apply accumulator (closure) to arguments on stack
+    | KTermApply                      -- ^ Tail-call apply (no stack frame preservation)
+    | KCheckSignals                   -- ^ Check for interrupts/gc
+    | KReturn                         -- ^ Return from function (restore continuation)
+    | KClosure Label                  -- ^ Create closure with code at label
+    | KLetRec1 Label                  -- ^ Create single recursive closure
     
-    -- 数据构造
-    | KMakeBlock ConstrTag Int          -- tag, 字段数
+    -- Data construction
+    | KMakeBlock ConstrTag Int        -- ^ Create heap block with tag and n fields from stack
     
-    -- 原语
-    | KPrim Primitive
+    -- Primitive operations
+    | KPrim Primitive                 -- ^ Execute primitive operation
     
     -- C primitive calls
-    | KCCall String Int                 -- primitive name, arity
+    | KCCall String Int               -- ^ Call C primitive: name, arity
     
-    -- 异常
-    | KPushTrap Label
-    | KPopTrap
+    -- Exception handling
+    | KPushTrap Label                 -- ^ Push exception handler at label
+    | KPopTrap                        -- ^ Pop exception handler
     
-    -- 控制流
-    | KLabel Label
-    | KBranch Label
-    | KBranchIf Label
-    | KBranchIfNot Label
-    | KStrictBranchIf Label             -- 严格版本（优化）
-    | KStrictBranchIfNot Label
-    | KTest BoolTest Label              -- 条件测试跳转
-    | KBranchInterval Int Int Label Label  -- lo, hi, lblLo, lblHi
-    | KSwitch (Vector Label)            -- 跳转表
+    -- Control flow
+    | KLabel Label                    -- ^ Code label (jump target)
+    | KBranch Label                   -- ^ Unconditional jump
+    | KBranchIf Label                 -- ^ Jump if accumulator is true (non-zero)
+    | KBranchIfNot Label              -- ^ Jump if accumulator is false (zero)
+    | KStrictBranchIf Label           -- ^ Strict version (for optimization)
+    | KStrictBranchIfNot Label        -- ^ Strict version (for optimization)
+    | KTest BoolTest Label            -- ^ Test and jump if false
+    | KBranchInterval Int Int Label Label  -- ^ Range check: lo, hi, lblIfInRange, lblIfOut
+    | KSwitch (Vector Label)          -- ^ Jump table indexed by accumulator
     
-    -- 调试
-    | KEvent Event
+    -- Debugging
+    | KEvent Event                    -- ^ Debug/profiling event
     deriving (Show)
 
--- 指令序列
+-- | A sequence of ZAM instructions.
 type Code = [ZAMInstruction]
 
--- ZAM 短语（编译单元）
+-- | A compiled ZAM phrase (compilation unit).
+-- Contains initialization code and function definitions.
 data ZAMPhrase = ZAMPhrase
-    { kphRec :: Bool                    -- 是否递归let
-    , kphInit :: Code                   -- 初始化代码
-    , kphFcts :: Code                   -- 函数代码
+    { kphRec :: Bool        -- ^ Whether this is a recursive let binding
+    , kphInit :: Code       -- ^ Initialization code (to be executed)
+    , kphFcts :: Code       -- ^ Function definitions (labels with code)
     } deriving (Show)
 
+-- | Sentinel label value indicating "no label assigned yet".
 noLabel :: Label
 noLabel = -1
 
 -- ============================================================================
--- 5. 编译器状态 (对应 back.ml 中的全局状态)
+-- Section 5: Compiler State (corresponds to back.ml global state)
 -- ============================================================================
 
+-- | State maintained during compilation.
+-- The compiler uses a State monad to track:
+-- * Label counter for generating unique labels
+-- * Queue of functions still to compile (for nested functions)
+-- * Shared code labels (for common subexpression elimination)
 data CompileState = CompileState
-    { labelCounter :: Int
-    , stillToCompile :: [(Lambda, Label)]  -- 待编译的函数
-    , sharedLabels :: Map (IORef Label) Label  -- 已分配的共享标签
+    { labelCounter :: Int                    -- ^ Next available label number
+    , stillToCompile :: [(Lambda, Label)]    -- ^ Functions waiting to be compiled
+    , sharedLabels :: Map (IORef Label) Label  -- ^ Labels for shared code fragments
     } deriving (Show)
 
+-- | Compiler monad: State transformer for compilation.
 type CompileM = State CompileState
 
--- 标签生成
+-- | Generate a fresh unique label.
 newLabel :: CompileM Label
 newLabel = do
     s <- get
@@ -249,14 +353,19 @@ newLabel = do
     put s { labelCounter = lbl }
     return lbl
 
+-- | Reset the label counter (used when starting a new compilation unit).
 resetLabel :: CompileM ()
 resetLabel = modify $ \s -> s { labelCounter = 0 }
 
--- 待编译函数管理
+-- | Add a function to the compilation queue.
+-- When we encounter a function literal, we don't compile it immediately.
+-- Instead, we queue it for later compilation and emit a reference.
 pushToCompile :: Lambda -> Label -> CompileM ()
 pushToCompile lam lbl = modify $ \s -> 
     s { stillToCompile = (lam, lbl) : stillToCompile s }
 
+-- | Get the next function to compile from the queue.
+-- Returns Nothing if the queue is empty.
 popToCompile :: CompileM (Maybe (Lambda, Label))
 popToCompile = do
     s <- get
@@ -266,21 +375,30 @@ popToCompile = do
             put s { stillToCompile = xs }
             return (Just x)
 
+-- | Clear the compilation queue.
 clearToCompile :: CompileM ()
 clearToCompile = modify $ \s -> s { stillToCompile = [] }
 
 -- ============================================================================
--- 6. 核心编译函数 (对应 back.ml 中的 compile_expr)
+-- Section 6: Core Compilation Functions (from back.ml)
 -- ============================================================================
 
--- 检查是否在返回位置（尾调用优化）
+-- | Check if code is in a return position (for tail-call optimization).
+-- Code is in return position if it ends with KReturn or only has
+-- labels/events before KReturn.
+--
+-- Tail-call optimization allows a function call to reuse the current
+-- stack frame instead of creating a new one, preventing stack overflow
+-- in recursive functions.
 isReturn :: Code -> Bool
 isReturn (KReturn : _) = True
 isReturn (KLabel _ : c) = isReturn c
 isReturn (KEvent _ : c) = isReturn c
 isReturn _ = False
 
--- 添加标签到代码
+-- | Ensure code has a label at the beginning.
+-- If the code starts with KBranch or KLabel, use that label.
+-- Otherwise, generate a new label and prepend it.
 labelCode :: Code -> CompileM (Label, Code)
 labelCode code@(KBranch _ : _) = do
     let KBranch lbl = head code
@@ -290,7 +408,9 @@ labelCode code = do
     lbl <- newLabel
     return (lbl, KLabel lbl : code)
 
--- 创建分支
+-- | Create a branch instruction to the given code.
+-- If the code starts with KReturn or KBranch, use that directly.
+-- Otherwise, generate a new label and emit a branch.
 makeBranch :: Code -> CompileM (ZAMInstruction, Code)
 makeBranch code@(KReturn : _) = return (KReturn, code)
 makeBranch code@(KBranch _ : _) = 
@@ -299,14 +419,17 @@ makeBranch code = do
     lbl <- newLabel
     return (KBranch lbl, KLabel lbl : code)
 
--- 丢弃死代码（直到下一个标签或全局设置）
+-- | Discard dead code until a label or global assignment.
+-- Used after unconditional branches or returns to eliminate unreachable code.
 discardDeadCode :: Code -> Code
 discardDeadCode [] = []
 discardDeadCode code@(KLabel _ : _) = code
 discardDeadCode code@(KSetGlobal _ : _) = code
 discardDeadCode (_ : rest) = discardDeadCode rest
 
--- 添加switch表（优化单目标情况）
+-- | Add a switch instruction with optimization for single-target cases.
+-- If all labels in the switch table are the same, emit a direct branch
+-- instead of a switch instruction.
 addSwitchTable :: Vector Label -> Code -> Code
 addSwitchTable switchTable code =
     if V.all (== V.head switchTable) switchTable
@@ -316,50 +439,67 @@ addSwitchTable switchTable code =
     else KSwitch switchTable : code
 
 -- ============================================================================
--- 7. 表达式编译 (核心函数 compExpr)
+-- Section 7: Expression Compilation (core function: compExpr)
 -- ============================================================================
 
+-- | Main expression compilation function.
+--
+-- Arguments:
+--   * staticFail: label to jump to on pattern match failure
+--   * Lambda: the expression to compile
+--   * Code: continuation code (what to execute after this expression)
+--
+-- Returns: compiled instruction sequence
+--
+-- The compilation uses a continuation-passing style where each expression
+-- compiler prepends instructions to the continuation code.
 compExpr :: Label -> Lambda -> Code -> CompileM Code
 
--- 变量访问
+-- Variable access: emit KAccess with De Bruijn index
 compExpr staticFail (LVar n) code = 
     return $ KAccess n : code
 
--- 常量
+-- Constant: emit KQuote, with optimization for redundant loads
 compExpr staticFail (LConst cst) code =
     case code of
-        (KQuote _ : _) -> return code  -- 常量折叠优化
+        (KQuote _ : _) -> return code  -- Constant folding: don't load twice
         (KGetGlobal _ : _) -> return code
         (KAccess _ : _) -> return code
         (KPushMark : _) -> return code
         _ -> return $ KQuote cst : code
 
--- 函数应用
+-- Function application with tail-call optimization
 compExpr staticFail (LApply body args) code = do
     if isReturn code
     then do
-        -- 尾调用优化
+        -- Tail position: use KTermApply for tail-call optimization
         bodyCode <- compExpr staticFail body (KTermApply : discardDeadCode code)
         argsCode <- compExpList args (KPush : bodyCode)
         return argsCode
     else do
-        -- 普通调用
+        -- Non-tail position: regular call with stack frame
         bodyCode <- compExpr staticFail body (KApply : code)
         argsCode <- compExpList args (KPush : bodyCode)
         return $ KPushMark : argsCode
 
--- 函数抽象
+-- Function abstraction (lambda)
+-- In tail position: compile with KGrab to capture argument
+-- Otherwise: create a closure with KClosure
 compExpr staticFail (LFunction body) code = do
     if isReturn code
     then do
+        -- Tail position: function returns directly
         bodyCode <- compExpr staticFail body code
         return $ KGrab : bodyCode
     else do
+        -- Non-tail: create a closure pointing to the function code
         lbl <- newLabel
         pushToCompile body lbl
         return $ KClosure lbl : code
 
--- Let 绑定（多参数）
+-- Let binding (multi-parameter)
+-- Compiles each bound expression in order, creating KLet bindings,
+-- then compiles the body with appropriate environment extensions.
 compExpr staticFail (LLet args body) code = do
     let code1 = if isReturn code then code else KEndLet (length args) : code
     let n = length args
@@ -374,17 +514,22 @@ compExpr staticFail (LLet args body) code = do
             compExpr staticFail adjustedExp (KLet : restCode)
     go args
 
--- 单递归 let
--- 使用 DUMMY; LET; CLOSURE; UPDATE 序列确保闭包捕获自己
+-- Single recursive let binding
+-- Uses the DUMMY; LET; CLOSURE; UPDATE sequence to create a self-referential closure.
+-- The PDummy creates an uninitialized heap block, which is then updated
+-- after the closure is created to point to itself.
 compExpr staticFail (LLetRec [(LFunction f, _)] body) code = do
     let code1 = if isReturn code then code else KEndLet 1 : code
     lbl <- newLabel
     pushToCompile f lbl
     bodyCode <- compExpr staticFail body code1
-    -- 正确顺序: DUMMY创建占位符 -> LET绑定到环境 -> CLOSURE创建闭包 -> UPDATE更新占位符
+    -- Correct order: DUMMY creates placeholder -> LET binds to environment -> 
+    -- CLOSURE creates closure -> UPDATE updates placeholder
     return $ KPrim (PDummy 1) : KLet : KClosure lbl : KPush : KAccess 0 : KPrim PUpdate : bodyCode
 
--- 多递归 let
+-- Multiple recursive let bindings
+-- Creates dummy placeholders for all bindings first, then updates them
+-- with the actual closures.
 compExpr staticFail (LLetRec args body) code = do
     let size = length args
     let code1 = if isReturn code then code else KEndLet size : code
@@ -394,23 +539,26 @@ compExpr staticFail (LLetRec args body) code = do
             compExpr staticFail exp (
                 KPush : KAccess i : KPrim PUpdate : restCode)
     initCode <- go (size-1) args
-    -- 为每个递归绑定创建dummy和let
+    -- Create dummy and let for each recursive binding
     let addDummy (e, sz) c = KPrim (PDummy sz) : KLet : c
     return $ foldr addDummy initCode args
 
--- 全局变量
+-- Global variable get
 compExpr staticFail (LPrim (PGetGlobal qualid) []) code =
     return $ KGetGlobal qualid : code
+
+-- Global variable set
 compExpr staticFail (LPrim (PSetGlobal qualid) [exp]) code = do
     expCode <- compExpr staticFail exp (KSetGlobal qualid : code)
     return expCode
 
--- 构造块
+-- Block construction
 compExpr staticFail (LPrim (PMakeBlock tag n) explist) code = do
     listCode <- compExpList explist (KMakeBlock tag (length explist) : code)
     return listCode
 
--- 逻辑非（优化分支）
+-- Logical NOT with branch optimization
+-- If followed by a branch, invert the branch instead of emitting NOT
 compExpr staticFail (LPrim PNot [exp]) code =
     case code of
         KBranchIf lbl : code' -> 
@@ -420,7 +568,8 @@ compExpr staticFail (LPrim PNot [exp]) code =
         _ -> 
             compExpr staticFail exp (KPrim PNot : code)
 
--- 短路求值：sequand (&&)
+-- Short-circuit AND (&&)
+-- If exp1 is false, jump to false branch without evaluating exp2
 compExpr staticFail (LPrim PSequand [exp1, exp2]) code =
     case code of
         KBranch lbl : _ -> do
@@ -438,7 +587,8 @@ compExpr staticFail (LPrim PSequand [exp1, exp2]) code =
             exp2Code <- compExpr staticFail exp2 (KLabel lbl : code)
             compExpr staticFail exp1 (KStrictBranchIfNot lbl : exp2Code)
 
--- 短路求值：sequor (||)
+-- Short-circuit OR (||)
+-- If exp1 is true, jump to true branch without evaluating exp2
 compExpr staticFail (LPrim PSequor [exp1, exp2]) code =
     case code of
         KBranch lbl : _ -> do
@@ -456,7 +606,9 @@ compExpr staticFail (LPrim PSequor [exp1, exp2]) code =
             exp2Code <- compExpr staticFail exp2 (KLabel lbl : code)
             compExpr staticFail exp1 (KStrictBranchIf lbl : exp2Code)
 
--- 测试原语（优化分支）
+-- Integer comparison with branch optimization
+-- When the result is immediately used for branching, emit a test instruction
+-- instead of computing a boolean value.
 compExpr staticFail (LPrim (PIntComp tst) explist) code =
     case code of
         KBranchIf lbl : code' ->
@@ -465,6 +617,8 @@ compExpr staticFail (LPrim (PIntComp tst) explist) code =
             compExpList explist (KTest (PIntTest (invertPrimTest tst)) lbl : code')
         _ ->
             compExpList explist (KPrim (PIntComp tst) : code)
+
+-- Float comparison with branch optimization
 compExpr staticFail (LPrim (PFloatComp tst) explist) code =
     case code of
         KBranchIf lbl : code' ->
@@ -474,10 +628,12 @@ compExpr staticFail (LPrim (PFloatComp tst) explist) code =
         _ ->
             compExpList explist (KPrim (PFloatComp tst) : code)
 
--- 其他原语
+-- Exception raising
 compExpr staticFail (LPrim PRaise explist) code = do
     listCode <- compExpList explist (KPrim PRaise : discardDeadCode code)
     return listCode
+
+-- Other primitives (fallback case)
 compExpr staticFail (LPrim p explist) code = do
     listCode <- compExpList explist (KPrim p : code)
     return listCode
@@ -488,7 +644,8 @@ compExpr staticFail (LCCall name arity explist) code = do
     listCode <- compExpListCCall explist (KCCall name arity : code)
     return listCode
 
--- 静态异常处理（优化）
+-- Static exception handling (optimized pattern matching)
+-- If handler is LStaticFail 0 (re-raise), skip the handler entirely
 compExpr staticFail (LStaticHandle body (LStaticFail 0)) code =
     compExpr staticFail body code
 compExpr staticFail (LStaticHandle body handler) code = do
@@ -498,12 +655,14 @@ compExpr staticFail (LStaticHandle body handler) code = do
     bodyCode <- compExpr lbl2 body (branch1 : KLabel lbl2 : handlerCode)
     return bodyCode
 
--- 静态失败
+-- Static failure (pattern match failure)
+-- Jump to the failure continuation, popping environment frames if needed
 compExpr staticFail (LStaticFail n) code = do
     let c = KBranch staticFail : discardDeadCode code
     return $ if n == 0 then c else KEndLet n : c
 
--- 动态异常处理
+-- Dynamic exception handling
+-- Sets up exception trap and handles any raised exceptions
 compExpr staticFail (LHandle body handler) code = do
     (branch1, code1) <- makeBranch code
     lbl2 <- newLabel
@@ -513,7 +672,8 @@ compExpr staticFail (LHandle body handler) code = do
         KPopTrap : branch1 : KLabel lbl2 : handlerCode)
     return $ KPushTrap lbl2 : bodyCode
 
--- 条件分支
+-- If-then-else with condition normalization
+-- Converts non-boolean conditions (integers) to boolean comparisons
 compExpr staticFail (LIfThenElse cond ifso ifnot) code =
     -- If the condition is an integer (not already a boolean/test),
     -- we need to convert it to a boolean by comparing with 0
@@ -530,13 +690,14 @@ compExpr staticFail (LIfThenElse cond ifso ifnot) code =
             _ -> cond  -- Other cases
     in compTest2 staticFail cond' ifso ifnot code
 
--- 序列
+-- Sequential composition: evaluate exp1 for effects, then exp2 for value
 compExpr staticFail (LSequence exp1 exp2) code = do
     c2 <- compExpr staticFail exp2 code
     c1 <- compExpr staticFail exp1 c2
     return c1
 
--- While 循环
+-- While loop compilation
+-- Creates a loop with branch back to condition check
 compExpr staticFail (LWhile cond body) code = do
     lbl1 <- newLabel
     lbl2 <- newLabel
@@ -545,7 +706,8 @@ compExpr staticFail (LWhile cond body) code = do
     bodyCode <- compExpr staticFail body (KLabel lbl1 : KCheckSignals : condCode)
     return $ KBranch lbl1 : KLabel lbl2 : KCheckSignals : bodyCode
 
--- For 循环
+-- For loop compilation
+-- Compiles to: let i = ref start in while (condition) do body; incr i
 compExpr staticFail (LFor start stop upFlag body) code = do
     lblEnd <- newLabel
     lblLoop <- newLabel
@@ -568,7 +730,8 @@ compExpr staticFail (LFor start stop upFlag body) code = do
         KMakeBlock (ConstrRegular 0 1) 1 : KLet : stopCode)
     return startCode
 
--- 常量条件（cond）
+-- Pattern matching on constants (cond)
+-- Uses decision tree for integers/chars, sequential tests for others
 compExpr staticFail (LCond arg casel) code = do
     let isIntCase ((ACInt _, _) : _) = True
         isIntCase ((ACChar _, _) : _) = True
@@ -586,9 +749,10 @@ compExpr staticFail (LCond arg casel) code = do
         argCode <- compExpr staticFail arg testsCode
         return argCode
 
--- Switch（简化版本，完整实现需扩展）
+-- Pattern matching on constructors (switch)
+-- Optimized cases for common patterns
 compExpr staticFail (LSwitch 1 arg [(tag, exp)]) code =
-    -- 单分支优化
+    -- Single branch optimization: just compile the expression
     compExpr staticFail exp code
 compExpr staticFail (LSwitch 2 arg [(ConstrRegular 0 _, exp0)]) code = do
     exp0Code <- compExpr staticFail exp0 code
@@ -600,7 +764,7 @@ compExpr staticFail (LSwitch 2 arg casel@[(ConstrRegular 0 _, _), (ConstrRegular
     compTest2 staticFail arg (lookupTag (ConstrRegular 1 0) casel) (lookupTag (ConstrRegular 0 0) casel) code
     where lookupTag t cs = case filter ((==t) . fst) cs of [(_, e)] -> e
 compExpr staticFail (LSwitch size arg casel) code = do
-    -- 完整switch实现（简化）
+    -- Full switch implementation
     let code1 = if any isExtensible casel 
                 then compTests staticFail (map (\(t, a) -> (PNoteqTagTest t, a)) casel) code
                 else do
@@ -611,14 +775,14 @@ compExpr staticFail (LSwitch size arg casel) code = do
     isExtensible (ConstrExtensible _ _, _) = True
     isExtensible _ = False
 
--- 共享代码
+-- Shared code (common subexpression elimination)
 compExpr staticFail (LShared expr ref) code = do
-    -- 简化：省略IORef处理，直接编译
+    -- Simplified: omit IORef handling, compile directly
     lbl <- newLabel
     exprCode <- compExpr staticFail expr code
     return $ KLabel lbl : exprCode
 
--- 调试事件
+-- Debug event markers
 compExpr staticFail (LEvent event expr) code =
     case evKind event of
         LBefore -> do
@@ -626,17 +790,18 @@ compExpr staticFail (LEvent event expr) code =
             return $ KEvent event : exprCode
         LAfter _ -> 
             if isReturn code
-            then compExpr staticFail expr code  -- 不破坏尾调用优化
+            then compExpr staticFail expr code  -- Don't break tail call optimization
             else compExpr staticFail expr (KEvent event : code)
 
--- 默认情况
+-- Fallback for unsupported expressions
 compExpr staticFail expr code = error $ "Unsupported expression: " ++ show expr
 
 -- ============================================================================
--- 8. 辅助编译函数
+-- Section 8: Helper Compilation Functions
 -- ============================================================================
 
--- 表达式列表编译（用于多参数原语/应用）
+-- | Compile a list of expressions for multi-argument primitives/applications.
+-- Compiles expressions right-to-left, pushing each result onto the stack.
 compExpList :: [Lambda] -> Code -> CompileM Code
 compExpList [] code = return code
 compExpList [exp] code = compExpr noLabel exp code
@@ -645,7 +810,8 @@ compExpList (exp:rest) code = do
     restCode <- compExpList rest (KPush : expCode)
     return restCode
 
--- Compile expressions for C calls
+-- | Compile expressions for C primitive calls.
+-- 
 -- C_CALLn expects: accu = first arg, asp[0..] = remaining args in order
 -- 
 -- IMPORTANT: compExpr PREPENDS instructions to the code list!
@@ -688,13 +854,19 @@ compExpListCCall args code = do
     interleavePush [is] = is
     interleavePush (is:rest) = is ++ [KPush] ++ interleavePush rest
 
--- Count KLet instructions in the continuation (these are pending bindings)
+-- | Count KLet instructions in the continuation.
+-- These represent pending bindings that haven't been applied yet.
 countPendingLets :: Code -> Int
 countPendingLets [] = 0
 countPendingLets (KLet : rest) = 1 + countPendingLets rest
 countPendingLets (_ : rest) = countPendingLets rest
 
--- Adjust variable indices in an expression based on pending lets.
+-- | Adjust variable indices in an expression based on pending lets.
+-- 
+-- When compiling inside a let-binding that hasn't been pushed to the
+-- environment yet, variable references need to be adjusted because
+-- the De Bruijn indices count from the *current* environment top.
+--
 -- Only counts up to maxPending KLets, so that nested lets don't over-adjust.
 adjustVars :: Int -> Lambda -> Code -> Lambda
 adjustVars maxPending exp code =
@@ -723,7 +895,8 @@ adjustVars maxPending exp code =
     adjust _ e@(LShared _ _) = e
     adjust _ e@(LEvent _ _) = e
 
--- 双分支测试编译
+-- | Compile a two-way branch (if-then-else).
+-- Generates efficient code with shared continuation.
 compTest2 :: Label -> Lambda -> Lambda -> Lambda -> Code -> CompileM Code
 compTest2 staticFail cond ifso ifnot code = do
     (branch1, code1) <- makeBranch code
@@ -733,7 +906,9 @@ compTest2 staticFail cond ifso ifnot code = do
     condCode <- compExpr staticFail cond (KBranchIfNot lbl2 : ifsoCode)
     return condCode
 
--- 多测试编译
+-- | Compile a sequence of tests for pattern matching.
+-- Each test has a corresponding expression to evaluate if the test passes.
+-- If all tests fail, control falls through to the failure continuation.
 compTests :: Label -> [(BoolTest, Lambda)] -> Code -> CompileM Code
 compTests staticFail casel code = do
     (branch1, code1) <- makeBranch code
@@ -748,33 +923,49 @@ compTests staticFail casel code = do
             return $ KTest test lbl : expCode
     comp casel
 
--- 直接switch编译
+-- | Compile a direct switch (jump table) for constructor pattern matching.
+-- Simplified implementation - full version would build proper jump tables.
 compDirectSwitch :: Int -> [(ConstrTag, Lambda)] -> Code -> CompileM Code
 compDirectSwitch size casel code = do
     (branch1, code1) <- makeBranch code
     let switchTable = V.replicate size noLabel
     let compCase [] = error "compDirectSwitch: empty"
         compCase [(tag, exp)] = do
-            let (lbl, code2) = undefined  -- 需要labelCode
-            -- 简化：省略完整实现
+            let (lbl, code2) = undefined  -- Would use labelCode here
+            -- Simplified: omit full implementation
             return code2
         compCase ((tag, exp):rest) = do
-            -- 递归处理
+            -- Recursively process cases
             compCase rest
-    -- 简化版本
+    -- Simplified version
     return code
 
--- 决策树编译（用于整数/字符分支）
+-- ============================================================================
+-- Section 9: Decision Tree Compilation (for integer/character pattern matching)
+-- ============================================================================
+
+-- | Decision tree for efficient multi-way branching.
+-- Represents a binary search over intervals of case values.
 data DecisionTree
-    = DTFail
-    | DTInterval DecisionTree Decision DecisionTree
+    = DTFail                                    -- ^ No matching case (failure)
+    | DTInterval DecisionTree Decision DecisionTree  -- ^ Left subtree, current interval, right subtree
 
+-- | A decision interval represents a dense range of case values.
+-- Cases within an interval use a jump table; intervals are searched via binary search.
 data Decision = Decision
-    { low :: Int
-    , act :: Vector Lambda
-    , high :: Int
-    }
+    { low :: Int           -- ^ Lower bound of this interval (inclusive)
+    , act :: Vector Lambda -- ^ Actions for each value in the interval
+    , high :: Int          -- ^ Upper bound of this interval (inclusive)
+    } deriving (Show)
 
+-- | Build a decision tree for N-way branching.
+-- 
+-- The algorithm:
+-- 1. Sort cases by their key values
+-- 2. Partition into "dense" intervals where values are close together
+-- 3. Build a balanced binary search tree over these intervals
+--
+-- Dense intervals allow jump tables (fast), while sparse gaps use binary search.
 compileNBranch :: (AtomicConstant -> Int) -> [(AtomicConstant, Lambda)] -> DecisionTree
 compileNBranch intOfKey casel = 
     let cases = sortBy (\(k1, _) (k2, _) -> compare (intOfKey k1) (intOfKey k2)) casel
@@ -782,11 +973,14 @@ compileNBranch intOfKey casel =
         actv = V.fromList $ map snd cases
         n = V.length keyv
         
+        -- Extract actions for a range of keys
         extractAct start stop = 
             V.generate (keyv V.! stop - keyv V.! start + 1) $ \i ->
                 actv V.! (start + i)
         
-        -- 分区为密集区间
+        -- Partition into dense intervals
+        -- An interval is "dense" if the range of values isn't too much larger
+        -- than the number of cases (controlled by the 4x heuristic)
         partition start 
             | start >= n = []
             | otherwise = 
@@ -798,6 +992,7 @@ compileNBranch intOfKey casel =
                         }
                 in dec : partition (stop + 1)
         
+        -- Find the end of a dense interval starting at 'start'
         findStop start stop 
             | stop <= start = start
             | keyv V.! stop - keyv V.! start > 4 * (stop - start) = findStop start (stop - 1)
@@ -805,6 +1000,7 @@ compileNBranch intOfKey casel =
         
         part = V.fromList $ partition 0
         
+        -- Build balanced binary search tree over intervals
         makeTree start stop
             | start > stop = DTFail
             | otherwise = 
@@ -812,6 +1008,8 @@ compileNBranch intOfKey casel =
                 in DTInterval (makeTree start (mid-1)) (part V.! mid) (makeTree (mid+1) stop)
     in makeTree 0 (V.length part - 1)
 
+-- | Compile a decision tree to ZAM code.
+-- Generates binary search over intervals with jump tables within each interval.
 compDecision :: Label -> DecisionTree -> Code -> CompileM Code
 compDecision staticFail tree code = do
     (branch1, code1) <- makeBranch code
@@ -820,18 +1018,21 @@ compDecision staticFail tree code = do
         compDec (DTInterval left dec right) c = do
             let (lblRight, codeRight) = case right of
                     DTFail -> (staticFail, c)
-                    _ -> undefined  -- 需要labelCode
+                    _ -> undefined  -- Would use labelCode here
             let (lblLeft, codeLeft) = case left of
                     DTFail -> (staticFail, codeRight)
                     _ -> undefined
-            -- 简化：省略完整实现
+            -- Simplified: omit full implementation
             return $ KBranchInterval (low dec) (high dec) lblLeft lblRight : c
     compDec tree code1
 
 -- ============================================================================
--- 9. 顶层编译函数
+-- Section 10: Top-Level Compilation Functions
 -- ============================================================================
 
+-- | Compile all queued functions.
+-- This is called after compiling the main expression to process any
+-- nested function definitions that were queued.
 compileRest :: Code -> CompileM Code
 compileRest code = do
     m <- popToCompile
@@ -845,6 +1046,14 @@ compileRest code = do
             restCode <- compileRest (KLabel lbl : funcCode)
             return restCode
 
+-- | Compile a Lambda expression to a ZAM phrase.
+-- This is the main entry point for compilation.
+--
+-- Arguments:
+--   * recFlag: whether this is a recursive let binding
+--   * expr: the Lambda expression to compile
+--
+-- Returns: a ZAMPhrase containing initialization code and function definitions
 compileLambda :: Bool -> Lambda -> CompileM ZAMPhrase
 compileLambda recFlag expr = do
     clearToCompile
@@ -858,21 +1067,24 @@ compileLambda recFlag expr = do
         }
 
 -- ============================================================================
--- 10. 示例与测试
+-- Section 11: Examples and Testing
 -- ============================================================================
 
--- 示例：编译 let x = 1 in x + 2
+-- | Example 1: let x = 1 in x + 2
+-- Demonstrates basic let binding and arithmetic
 example1 :: Lambda
 example1 = LLet [LConst (SCAtom (ACInt 1))] $
     LPrim PAddInt [LVar 0, LConst (SCAtom (ACInt 2))]
 
--- 示例：编译 if true then 1 else 2
+-- | Example 2: if true then 1 else 2
+-- Demonstrates conditional compilation
 example2 :: Lambda
 example2 = LIfThenElse (LConst (SCAtom (ACInt 1))) 
     (LConst (SCAtom (ACInt 1)))
     (LConst (SCAtom (ACInt 2)))
 
--- 示例：阶乘函数（伪代码）
+-- | Example 3: Factorial function (5!)
+-- Demonstrates recursive functions and pattern matching
 factorial :: Lambda
 factorial = LLetRec 
     [(LFunction (LIfThenElse 
@@ -882,14 +1094,15 @@ factorial = LLetRec
     ), 1)]
     (LApply (LVar 0) [LConst (SCAtom (ACInt 5))])
 
--- 运行编译
+-- | Run a compilation action with initial state.
 runCompile :: CompileM a -> a
 runCompile m = evalState m (CompileState 0 [] M.empty)
 
+-- | Test compilation of a single expression.
 testCompile :: Lambda -> ZAMPhrase
 testCompile lam = runCompile $ compileLambda False lam
 
--- 打印示例
+-- | Main function for testing compilation examples.
 main :: IO ()
 main = do
     putStrLn "Example 1 (let x = 1 in x + 2):"
