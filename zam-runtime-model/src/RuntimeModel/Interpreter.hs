@@ -62,10 +62,11 @@ import Control.Monad.Except
 import Control.Monad (when, unless)
 import qualified Data.ByteString as BS
 import Data.Word (Word8, Word16)
-import Data.Bits (shiftL, (.|.))
+import Data.Bits (shiftL, shiftR, (.|.))
 import Data.Int (Int16)
 
-import RuntimeModel.Values
+import RuntimeModel.Values hiding (decodeFloatVal, encodeFloatVal)
+import qualified RuntimeModel.Values as V
 import RuntimeModel.Stacks
 import RuntimeModel.Heap
 
@@ -254,6 +255,10 @@ execute opcode = case opcode of
     98  -> execGeInt
     -- Stop
     58  -> execStop
+    -- Float operations
+    101 -> execFloatOp
+    102 -> execIntOfFloat
+    103 -> execFloatComp
     -- C primitive calls
     18  -> execCCall1
     19  -> execCCall2
@@ -1015,6 +1020,79 @@ execCompOp name op = do
     modify $ \s -> s { zamAccu = result, zamAsp = asp' }
     traceEvent $ TEPrim $ name ++ " " ++ show (longVal result)
 
+-- ============================================================================
+-- Float Operations
+-- ============================================================================
+
+-- | Execute a float operation (opcode 101 with sub-opcode)
+execFloatOp :: ZAM ()
+execFloatOp = do
+    sub <- readByte
+    case sub of
+        0 -> execFloatOfInt    -- int -> float
+        1 -> execNegFloat      -- unary negation
+        2 -> execBinFloatOp "+" (+)
+        3 -> execBinFloatOp "-" (-)
+        4 -> execBinFloatOp "*" (*)
+        5 -> execBinFloatOp "/" (/)
+        _ -> throwError $ InvalidOpcode 101
+
+-- | Convert int in accu to float
+execFloatOfInt :: ZAM ()
+execFloatOfInt = do
+    a <- gets zamAccu
+    let d = fromIntegral (longVal a) :: Double
+    modify $ \s -> s { zamAccu = makeFloatValue d }
+    traceEvent $ TEPrim "float_of_int"
+
+-- | Convert float in accu to int
+execIntOfFloat :: ZAM ()
+execIntOfFloat = do
+    -- For now: float is stored as raw bits in accu
+    -- In full implementation, would decode from heap block
+    a <- gets zamAccu
+    let d = V.decodeFloatVal a
+    modify $ \s -> s { zamAccu = valLong (round d) }
+    traceEvent $ TEPrim "int_of_float"
+
+-- | Unary float negation
+execNegFloat :: ZAM ()
+execNegFloat = do
+    a <- gets zamAccu
+    let d = V.decodeFloatVal a
+    modify $ \s -> s { zamAccu = makeFloatValue (-d) }
+    traceEvent $ TEPrim "neg_float"
+
+-- | Binary float operation
+execBinFloatOp :: String -> (Double -> Double -> Double) -> ZAM ()
+execBinFloatOp name op = do
+    asp <- gets zamAsp
+    (b, asp') <- case stackPop asp of
+        Right x -> return x
+        Left err -> throwError $ StackError err
+    a <- gets zamAccu
+    let da = V.decodeFloatVal a
+    let db = V.decodeFloatVal b
+    let result = makeFloatValue (da `op` db)
+    modify $ \s -> s { zamAccu = result, zamAsp = asp' }
+    traceEvent $ TEPrim $ "f" ++ name ++ " " ++ show (da `op` db)
+
+-- | Float comparison (opcode 103 with sub-opcode for test type)
+execFloatComp :: ZAM ()
+execFloatComp = do
+    -- For now, just pop and compare as a simple equality test
+    -- Full implementation would read sub-opcode for comparison type
+    asp <- gets zamAsp
+    (b, asp') <- case stackPop asp of
+        Right x -> return x
+        Left err -> throwError $ StackError err
+    a <- gets zamAccu
+    let da = V.decodeFloatVal a
+    let db = V.decodeFloatVal b
+    let result = valLong (if da == db then 1 else 0)
+    modify $ \s -> s { zamAccu = result, zamAsp = asp' }
+    traceEvent $ TEPrim "float_comp"
+
 -- STOP: halt execution
 execStop :: ZAM ()
 execStop = do
@@ -1029,6 +1107,17 @@ execStop = do
 
 -- | C primitive table: maps primitive index to function
 -- This is a simplified version - full table would have all Caml Light primitives
+-- | Helper: extract a numeric value (int or float) as Double
+extractDouble :: Value -> Double
+extractDouble v
+    | isInt v   = fromIntegral (longVal v)
+    | otherwise = 0.0  -- For blocks, would need heap lookup
+
+-- | Helper: create a float value from Double
+-- Stores as raw bits in a Value (to be placed in a float block)
+makeFloatValue :: Double -> Value
+makeFloatValue d = V.encodeFloatVal d
+
 cPrimTable :: [(Word16, [Value] -> ZAM Value)]
 cPrimTable =
     [ (0, \args -> return $ valLong 0)  -- Placeholder
@@ -1037,10 +1126,101 @@ cPrimTable =
           (val:_) -> do
               let n = longVal val
               traceEvent $ TEPrim $ "output_int " ++ show n
-              -- In real implementation, would output to channel
-              return $ valLong 0  -- Return unit
+              return $ valLong 0
           _ -> return $ valLong 0)
-    -- TODO: Add more primitives as needed
+    -- Math primitives (index range 100-119)
+    -- exp: Double -> Double
+    , (100, \args -> case args of
+          (v:_) -> return $ makeFloatValue (exp (extractDouble v))
+          _ -> return $ makeFloatValue 0.0)
+    -- log: Double -> Double
+    , (101, \args -> case args of
+          (v:_) -> let x = extractDouble v in
+                   return $ makeFloatValue (if x > 0 then log x else 0.0)
+          _ -> return $ makeFloatValue 0.0)
+    -- sqrt: Double -> Double
+    , (102, \args -> case args of
+          (v:_) -> let x = extractDouble v in
+                   return $ makeFloatValue (if x >= 0 then sqrt x else 0.0)
+          _ -> return $ makeFloatValue 0.0)
+    -- pow: Double -> Double -> Double
+    , (103, \args -> case args of
+          (v1:v2:_) -> return $ makeFloatValue (extractDouble v1 ** extractDouble v2)
+          _ -> return $ makeFloatValue 0.0)
+    -- sin: Double -> Double
+    , (104, \args -> case args of
+          (v:_) -> return $ makeFloatValue (sin (extractDouble v))
+          _ -> return $ makeFloatValue 0.0)
+    -- cos: Double -> Double
+    , (105, \args -> case args of
+          (v:_) -> return $ makeFloatValue (cos (extractDouble v))
+          _ -> return $ makeFloatValue 0.0)
+    -- tan: Double -> Double
+    , (106, \args -> case args of
+          (v:_) -> return $ makeFloatValue (tan (extractDouble v))
+          _ -> return $ makeFloatValue 0.0)
+    -- log10: Double -> Double
+    , (118, \args -> case args of
+          (v:_) -> let x = extractDouble v in
+                   return $ makeFloatValue (if x > 0 then logBase 10 x else 0.0)
+          _ -> return $ makeFloatValue 0.0)
+    -- abs_float: Double -> Double
+    , (117, \args -> case args of
+          (v:_) -> return $ makeFloatValue (abs (extractDouble v))
+          _ -> return $ makeFloatValue 0.0)
+    -- int_of_float: Double -> Int
+    , (107, \args -> case args of
+          (v:_) -> return $ valLong (round (extractDouble v))
+          _ -> return $ valLong 0)
+    -- float_of_int: Int -> Double
+    , (108, \args -> case args of
+          (v:_) -> return $ makeFloatValue (fromIntegral (longVal v))
+          _ -> return $ makeFloatValue 0.0)
+    -- Array primitives (index range 200-203)
+    -- make_array: size, init_val -> array
+    , (200, \args -> case args of
+          (sizeVal:initVal:_) -> do
+              let n = longVal sizeVal
+              let fields = replicate n initVal
+              let header = Header n White 254  -- TAG_ARRAY
+              heap <- gets zamHeap
+              let (addr, heap') = heapAlloc heap n 254 fields
+              modify $ \s -> s { zamHeap = heap' }
+              return $ Value (fromIntegral (unAddr addr) * 2)
+          _ -> return $ valLong 0)
+    -- array_get: arr, index -> element
+    , (201, \args -> case args of
+          (arrVal:idxVal:_) -> do
+              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              let idx = longVal idxVal
+              heap <- gets zamHeap
+              case heapLookup heap addr of
+                  Just (Block _ fields) | idx >= 0 && idx < length fields ->
+                      return $ fields !! idx
+                  _ -> return $ valLong 0
+          _ -> return $ valLong 0)
+    -- array_set: arr, index, value -> unit
+    , (202, \args -> case args of
+          (arrVal:idxVal:val:_) -> do
+              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              let idx = longVal idxVal
+              heap <- gets zamHeap
+              case heapLookup heap addr of
+                  Just (Block hdr fields) | idx >= 0 && idx < length fields ->
+                      let fields' = take idx fields ++ [val] ++ drop (idx+1) fields
+                          heap' = heapStore heap addr (Block hdr fields')
+                      in modify (\s -> s { zamHeap = heap' }) >> return (valLong 0)
+                  _ -> return $ valLong 0
+          _ -> return $ valLong 0)
+    -- array_length: arr -> length
+    , (203, \args -> case args of
+          (arrVal:_) -> do
+              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              heap <- gets zamHeap
+              case heapLookup heap addr of
+                  Just (Block (Header n _ _) _) -> return $ valLong n
+                  _ -> return $ valLong 0
+          _ -> return $ valLong 0)
     ]
 
 -- | Look up a C primitive by index

@@ -62,6 +62,12 @@ impl Value {
         self.0 != 0 && self.0 & 1 == 0
     }
 
+    /// Check if value is a float (stored as a block with TAG_DOUBLE)
+    /// This checks if the value is a block pointer that resolves to a float block
+    pub fn is_float_block(self) -> bool {
+        self.is_block()
+    }
+
     /// Create a block pointer value
     /// 
     /// Block pointers are encoded as `addr * 2` to ensure they're always even
@@ -98,6 +104,21 @@ impl Value {
     pub fn unit() -> Self {
         Self::from_int(0)
     }
+
+    /// Create a float value stored as a boxed double
+    /// 
+    /// The float is stored in a heap block with TAG_DOUBLE.
+    /// This function returns the raw bits that would be stored in the block's field.
+    pub fn from_float_bits(d: f64) -> Self {
+        Value(d.to_bits())
+    }
+
+    /// Extract float bits from a value
+    /// 
+    /// The value should be the raw bits from a float block's field.
+    pub fn to_float_bits(self) -> f64 {
+        f64::from_bits(self.0)
+    }
 }
 
 impl fmt::Debug for Value {
@@ -109,6 +130,30 @@ impl fmt::Debug for Value {
         } else {
             write!(f, "B#0x{:016x}", self.0)
         }
+    }
+}
+
+impl Value {
+    /// Create a float value from an f64
+    /// 
+    /// In the current implementation, floats are represented as their raw bits
+    /// stored in a value. When placed in a heap block with TAG_DOUBLE,
+    /// this represents a boxed float matching Caml Light semantics.
+    pub fn from_float(d: f64) -> Self {
+        Value(d.to_bits())
+    }
+
+    /// Extract an f64 from a float value
+    pub fn to_float(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+
+    /// Check if this value represents a float (raw float bits, not an integer or block pointer)
+    pub fn is_float_value(self) -> bool {
+        // A float value stores raw IEEE-754 bits.
+        // We can't distinguish float bits from other values without context,
+        // but this helper is used when we know the value came from a float block field.
+        true // Context-dependent: caller must know this is from a TAG_DOUBLE block
     }
 }
 

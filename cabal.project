@@ -1,3 +1,11 @@
+-- ZAM Project: Main cabal.project file
+-- This combines the verified runtime (from Agda extraction) with the runtime models
+
 packages:
-  zam-runtime-model/
-  zam-compiler/
+  agda/zam-verified-runtime.cabal
+  zam-runtime-model/zam-runtime-model.cabal
+  zam-compiler/zam-compiler.cabal
+
+-- Allow newer dependencies for the verified runtime
+allow-newer:
+  zam-verified-runtime:base

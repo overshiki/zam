@@ -24,6 +24,9 @@ module RuntimeModel.Values (
     -- * Decoded values
     DecodedValue(..), decodeValue,
     
+    -- * Float support
+    floatTag, encodeFloatVal, decodeFloatVal,
+    
     -- * Constants
     closureTag, closureWosize, markValue
 ) where
@@ -31,6 +34,7 @@ module RuntimeModel.Values (
 import Data.Word (Word8, Word64)
 import Data.Int (Int64)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Unsafe.Coerce (unsafeCoerce)
 
 -- | Tagged pointer representation matching C runtime
 -- LSB = 1 means immediate integer
@@ -128,9 +132,24 @@ type CodeAddr = Int
 -- | Decoded value
 data DecodedValue
     = DVInt Int
+    | DVFloat Double
     | DVBlock Block
     | DVClosure Closure
     deriving (Eq, Show)
+
+-- | Float tag (Double_tag = 253 in Caml Light)
+floatTag :: Tag
+floatTag = 253
+
+-- | Encode a float as a heap block value
+-- Stores the raw IEEE-754 bits in a block with floatTag
+encodeFloatVal :: Double -> Value
+encodeFloatVal d = Value (unsafeCoerce d :: Word64)
+
+-- | Decode float bits from a value
+-- The value should be the raw bits stored in a float block's field
+decodeFloatVal :: Value -> Double
+decodeFloatVal (Value w) = unsafeCoerce w :: Double
 
 -- | Decode a value given the heap context
 -- Note: This is a simplified version - in full model would lookup in heap

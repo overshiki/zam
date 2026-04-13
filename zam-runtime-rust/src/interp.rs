@@ -4,7 +4,7 @@ use crate::error::{Result, ZAMError};
 use crate::heap::{Heap, HeapAddr};
 use crate::opcode::Opcode;
 use crate::stack::{Frame, Stack};
-use crate::value::{BlockHeader, Color, Value, TAG_CLOSURE};
+use crate::value::{BlockHeader, Color, Value, TAG_ARRAY, TAG_CLOSURE, TAG_DOUBLE};
 
 /// Program counter type
 pub type CodeAddr = u32;
@@ -65,6 +65,7 @@ impl ZAM {
 
     /// Run the interpreter until STOP or error
     pub fn run(&mut self) -> Result<Value> {
+        eprintln!("RUN: trace_enabled={} code_len={}", self.trace_enabled, self.code.len());
         loop {
             // Check step limit before fetching next instruction
             if let Some(max) = self.max_steps {
@@ -128,6 +129,10 @@ impl ZAM {
                 Opcode::GtInt => { if self.trace_enabled { eprintln!("TEPrim \"GTINT\""); } self.exec_cmp(|a, b| a > b)?; }
                 Opcode::LeInt => { if self.trace_enabled { eprintln!("TEPrim \"LEINT\""); } self.exec_cmp(|a, b| a <= b)?; }
                 Opcode::GeInt => { if self.trace_enabled { eprintln!("TEPrim \"GEINT\""); } self.exec_cmp(|a, b| a >= b)?; }
+                // Float operations
+                Opcode::FloatOp => self.exec_float_op()?,
+                Opcode::IntOfFloat => self.exec_int_of_float()?,
+                Opcode::EqFloat => self.exec_float_cmp()?,
                 Opcode::NegInt => self.exec_neg()?,
                 Opcode::Switch => self.exec_switch()?,
                 Opcode::Atom0 => self.exec_atom(0)?,
@@ -270,7 +275,7 @@ impl ZAM {
     fn exec_access(&mut self) -> Result<()> {
         let n = self.read_byte()? as usize;
         if self.trace_enabled {
-            eprintln!("TEAccess {}", n);
+            eprintln!("TEAccess {} env={:?}", n, self.env);
         }
         self.exec_acc_n(n)
     }
@@ -279,11 +284,14 @@ impl ZAM {
     /// Note: This is a single-byte instruction with no arguments
     fn exec_let(&mut self) -> Result<()> {
         if self.trace_enabled {
-            eprintln!("TELet {:?}", self.accu);
+            eprintln!("TELet {:?} env_before={:?}", self.accu, self.env);
         }
         // Prepend accu to the environment (Caml Light semantics:
         // new bindings are at index 0, so ACC0 gets the most recent)
         self.env.insert(0, self.accu);
+        if self.trace_enabled {
+            eprintln!("TELet env_after={:?}", self.env);
+        }
         Ok(())
     }
 
@@ -355,10 +363,9 @@ impl ZAM {
 
     /// APPLY: Function application
     fn exec_apply(&mut self) -> Result<()> {
-        // Pop argument from stack
-        let arg = self.arg_stack.pop()?;
         if self.trace_enabled {
-            eprintln!("TEPrim \"APPLY arg={:?}\"", arg);
+            let top = self.arg_stack.peek(0).cloned();
+            eprintln!("TEPrim \"APPLY top={:?}\"", top);
         }
         
         // Push return frame
@@ -371,28 +378,22 @@ impl ZAM {
         // Jump to closure code
         let (code_addr, closure_env) = self.decode_closure()?;
         self.pc = code_addr;
+        self.env = closure_env;
         
-        // New environment: arg followed by captured closure environment
-        self.env = std::iter::once(arg).chain(closure_env.into_iter()).collect();
-        
+        // Note: arg stays on stack for GRAB to consume
         Ok(())
     }
 
     /// APPTERM: Tail call application
     fn exec_app_term(&mut self) -> Result<()> {
-        // Pop argument
-        let arg = self.arg_stack.pop()?;
-        
         // Get closure
-        let (code_addr, mut closure_env) = self.decode_closure()?;
-        
-        // Add argument to environment
-        closure_env.insert(0, arg);
+        let (code_addr, closure_env) = self.decode_closure()?;
         
         // Tail call - reuse current frame
         self.pc = code_addr;
         self.env = closure_env;
         
+        // Note: arg stays on stack for GRAB to consume
         Ok(())
     }
 
@@ -421,16 +422,46 @@ impl ZAM {
 
     /// GRAB: Grab argument or create partial application
     fn exec_grab(&mut self) -> Result<()> {
+        if self.trace_enabled {
+            let top = self.arg_stack.peek(0).cloned();
+            eprintln!("TEGRAB top={:?} env={:?}", top, self.env);
+        }
         // Check for MARK on arg stack
         if let Some(top) = self.arg_stack.peek(0) {
             if top.is_mark() {
-                // No more args - return
-                return self.exec_return();
+                // No more args - create partial application closure
+                // The closure points to current pc (after this GRAB)
+                // with current env (including already-grabbed args)
+                self.arg_stack.pop()?; // Pop MARK
+                
+                // Build closure fields: [code_addr, env...]
+                // pc currently points AFTER the GRAB instruction, so subtract 1
+                let mut fields = Vec::with_capacity(1 + self.env.len());
+                fields.push(Value::from_int((self.pc - 1) as i32));
+                fields.extend(self.env.iter().cloned());
+                
+                // Allocate closure block
+                let header = BlockHeader::new(fields.len(), Color::White, TAG_CLOSURE);
+                let addr = self.heap.alloc(header, fields)?;
+                self.accu = unsafe { Value::from_block(addr.0) };
+                
+                // Return to caller
+                let frame = self.ret_stack.pop()?;
+                self.pc = frame.pc;
+                self.env = frame.env;
+                
+                if self.trace_enabled {
+                    eprintln!("TEGRAB: partial application -> {:?}", self.accu);
+                }
+                return Ok(());
             }
         }
         
         // Pop argument and add to environment
         let arg = self.arg_stack.pop()?;
+        if self.trace_enabled {
+            eprintln!("TEGRAB: grabbed {:?} env={:?}", arg, self.env);
+        }
         self.env.insert(0, arg);
         Ok(())
     }
@@ -698,8 +729,72 @@ impl ZAM {
             });
         }
 
-        self.accu = dispatch_primitive(prim_idx, &args)?;
+        // Handle array primitives that need heap access
+        let result = match prim_idx {
+            200 => self.prim_make_array(&args),
+            201 => self.prim_array_get(&args),
+            202 => self.prim_array_set(&args),
+            203 => self.prim_array_length(&args),
+            _ => self.dispatch_primitive(prim_idx, &args),
+        }?;
+
+        self.accu = result;
         Ok(())
+    }
+
+    /// make_array: size, init_val -> array
+    fn prim_make_array(&mut self, args: &[Value]) -> Result<Value> {
+        if args.len() >= 2 {
+            let size = args[0].to_int() as usize;
+            let init_val = args[1];
+            let fields = vec![init_val; size];
+            let header = BlockHeader::new(size, Color::White, TAG_ARRAY);
+            let addr = self.heap.alloc(header, fields)?;
+            Ok(unsafe { Value::from_block(addr.0) })
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
+    /// array_get: arr, index -> element
+    fn prim_array_get(&self, args: &[Value]) -> Result<Value> {
+        if args.len() >= 2 {
+            let addr = HeapAddr(args[0].to_block());
+            let idx = args[1].to_int() as usize;
+            let block = self.heap.get(addr)
+                .ok_or(ZAMError::InvalidHeapAddress(addr))?;
+            block.get(idx)
+                .ok_or(ZAMError::InvalidBlockAccess { index: idx, size: block.header.size() })
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
+    /// array_set: arr, index, value -> unit
+    fn prim_array_set(&mut self, args: &[Value]) -> Result<Value> {
+        if args.len() >= 3 {
+            let addr = HeapAddr(args[0].to_block());
+            let idx = args[1].to_int() as usize;
+            let val = args[2];
+            let block = self.heap.get_mut(addr)
+                .ok_or(ZAMError::InvalidHeapAddress(addr))?;
+            block.set(idx, val);
+            Ok(Value::unit())
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
+    /// array_length: arr -> length
+    fn prim_array_length(&self, args: &[Value]) -> Result<Value> {
+        if args.len() >= 1 {
+            let addr = HeapAddr(args[0].to_block());
+            let block = self.heap.get(addr)
+                .ok_or(ZAMError::InvalidHeapAddress(addr))?;
+            Ok(Value::from_int(block.header.size() as i32))
+        } else {
+            Ok(Value::unit())
+        }
     }
 
     /// BOOLNOT: Logical not
@@ -720,6 +815,62 @@ impl ZAM {
     fn exec_pred(&mut self) -> Result<()> {
         let v = self.accu.to_int();
         self.accu = Value::from_int(v - 1);
+        Ok(())
+    }
+
+    /// FLOAT_OP: Execute float operation (reads sub-opcode)
+    fn exec_float_op(&mut self) -> Result<()> {
+        let sub = self.read_byte()?;
+        match sub {
+            0 => self.exec_float_of_int(),
+            1 => self.exec_neg_float(),
+            2 => self.exec_bin_float_op(|a, b| a + b),
+            3 => self.exec_bin_float_op(|a, b| a - b),
+            4 => self.exec_bin_float_op(|a, b| a * b),
+            5 => self.exec_bin_float_op(|a, b| a / b),
+            _ => Err(ZAMError::InvalidOpcode(101)),
+        }
+    }
+
+    /// FLOAT_OF_INT: Convert integer to float
+    fn exec_float_of_int(&mut self) -> Result<()> {
+        let n = self.accu.to_int();
+        self.accu = self.box_float(n as f64)?;
+        Ok(())
+    }
+
+    /// INT_OF_FLOAT: Convert float to integer
+    fn exec_int_of_float(&mut self) -> Result<()> {
+        let d = self.unbox_float(self.accu)?;
+        self.accu = Value::from_int(d.round() as i32);
+        Ok(())
+    }
+
+    /// NEG_FLOAT: Unary float negation
+    fn exec_neg_float(&mut self) -> Result<()> {
+        let d = self.unbox_float(self.accu)?;
+        self.accu = self.box_float(-d)?;
+        Ok(())
+    }
+
+    /// BIN_FLOAT_OP: Binary float operation
+    fn exec_bin_float_op<F>(&mut self, op: F) -> Result<()>
+    where
+        F: FnOnce(f64, f64) -> f64,
+    {
+        let b_val = self.arg_stack.pop()?;
+        let b = self.unbox_float(b_val)?;
+        let a = self.unbox_float(self.accu)?;
+        self.accu = self.box_float(op(a, b))?;
+        Ok(())
+    }
+
+    /// EQ_FLOAT: Float equality comparison
+    fn exec_float_cmp(&mut self) -> Result<()> {
+        let b_val = self.arg_stack.pop()?;
+        let b = self.unbox_float(b_val)?;
+        let a = self.unbox_float(self.accu)?;
+        self.accu = Value::from_int(if a == b { 1 } else { 0 });
         Ok(())
     }
 
@@ -942,83 +1093,195 @@ impl ZAM {
         
         Ok((code_addr, env))
     }
-}
 
-/// Primitive dispatch table
-fn dispatch_primitive(idx: u16, args: &[Value]) -> Result<Value> {
-    match idx {
-        // output_int: channel, value -> unit
-        48 => {
-            if args.len() >= 2 {
-                let channel = args[0].to_int();
-                let value = args[1].to_int();
-                if channel == 1 {
-                    print!("{}", value);
+    /// Box a float value into a heap block with TAG_DOUBLE
+    fn box_float(&mut self, d: f64) -> Result<Value> {
+        let bits = Value::from_float_bits(d);
+        let header = BlockHeader::new(1, Color::White, TAG_DOUBLE);
+        let addr = self.heap.alloc(header, vec![bits])?;
+        Ok(unsafe { Value::from_block(addr.0) })
+    }
+
+    /// Unbox a float value from a TAG_DOUBLE heap block
+    fn unbox_float(&self, v: Value) -> Result<f64> {
+        if v.is_int() {
+            // Integer passed where float expected - convert it
+            return Ok(v.to_int() as f64);
+        }
+        let addr = HeapAddr(v.to_block());
+        let block = self.heap.get(addr)
+            .ok_or(ZAMError::InvalidHeapAddress(addr))?;
+        let bits = block.get(0)
+            .ok_or(ZAMError::InvalidBlockAccess { index: 0, size: block.header.size() })?;
+        Ok(bits.to_float_bits())
+    }
+    /// Primitive dispatch table
+    fn dispatch_primitive(&mut self, idx: u16, args: &[Value]) -> Result<Value> {
+        match idx {
+            // output_int: channel, value -> unit
+            48 => {
+                if args.len() >= 2 {
+                    let channel = args[0].to_int();
+                    let value = args[1].to_int();
+                    if channel == 1 {
+                        print!("{}", value);
+                    } else {
+                        eprint!("{}", value);
+                    }
+                }
+                Ok(Value::unit())
+            }
+            // output_char: channel, char -> unit
+            47 => {
+                if args.len() >= 2 {
+                    let channel = args[0].to_int();
+                    let ch = args[1].to_int() as u8 as char;
+                    if channel == 1 {
+                        print!("{}", ch);
+                    } else {
+                        eprint!("{}", ch);
+                    }
+                }
+                Ok(Value::unit())
+            }
+            // flush: channel -> unit
+            46 => {
+                let _channel = args[0].to_int();
+                std::io::Write::flush(&mut std::io::stdout()).ok();
+                Ok(Value::unit())
+            }
+            // open_descriptor: fd -> channel
+            43 => {
+                let fd = args[0].to_int();
+                Ok(Value::from_int(fd))
+            }
+            // sys_time: () -> float (as int seconds for now)
+            83 => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i32;
+                Ok(Value::from_int(secs))
+            }
+            // sys_exit: code -> never returns
+            82 => {
+                let code = args[0].to_int();
+                std::process::exit(code);
+            }
+            // close_out: channel -> unit
+            52 => {
+                let _channel = args[0].to_int();
+                Ok(Value::unit())
+            }
+            // sys_open: path, flags, mode -> fd
+            79 => {
+                Ok(Value::from_int(3))
+            }
+            // input_int: channel -> int
+            55 => {
+                Ok(Value::from_int(0))
+            }
+            // input_char: channel -> char
+            54 => {
+                Ok(Value::from_int(0))
+            }
+            // Math primitives (index range 100-119)
+            // exp: Double -> Double
+            100 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(d.exp())
+            }
+            // log: Double -> Double
+            101 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(if d > 0.0 { d.ln() } else { 0.0 })
+            }
+            // sqrt: Double -> Double
+            102 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(if d >= 0.0 { d.sqrt() } else { 0.0 })
+            }
+            // pow: Double -> Double -> Double
+            103 => {
+                if args.len() >= 2 {
+                    let base = extract_double_at(&self.heap, args, 0);
+                    let exp = extract_double_at(&self.heap, args, 1);
+                    self.box_float(base.powf(exp))
                 } else {
-                    eprint!("{}", value);
+                    self.box_float(0.0)
                 }
             }
-            Ok(Value::unit())
-        }
-        // output_char: channel, char -> unit
-        47 => {
-            if args.len() >= 2 {
-                let channel = args[0].to_int();
-                let ch = args[1].to_int() as u8 as char;
-                if channel == 1 {
-                    print!("{}", ch);
-                } else {
-                    eprint!("{}", ch);
-                }
+            // sin: Double -> Double
+            104 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(d.sin())
             }
-            Ok(Value::unit())
+            // cos: Double -> Double
+            105 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(d.cos())
+            }
+            // tan: Double -> Double
+            106 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(d.tan())
+            }
+            // log10: Double -> Double
+            118 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(if d > 0.0 { d.log10() } else { 0.0 })
+            }
+            // abs_float: Double -> Double
+            117 => {
+                let d = extract_double(&self.heap, args);
+                self.box_float(d.abs())
+            }
+            // int_of_float: Double -> Int
+            107 => {
+                let d = extract_double(&self.heap, args);
+                Ok(Value::from_int(d as i32))
+            }
+            // float_of_int: Int -> Double
+            108 => {
+                let n = args[0].to_int();
+                self.box_float(n as f64)
+            }
+            _ => Err(ZAMError::InvalidPrimitive(idx)),
         }
-        // flush: channel -> unit
-        46 => {
-            let _channel = args[0].to_int();
-            std::io::Write::flush(&mut std::io::stdout()).ok();
-            Ok(Value::unit())
-        }
-        // open_descriptor: fd -> channel
-        43 => {
-            let fd = args[0].to_int();
-            // Return the fd as the channel handle
-            Ok(Value::from_int(fd))
-        }
-        // sys_time: () -> float (as int seconds for now)
-        83 => {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i32;
-            Ok(Value::from_int(secs))
-        }
-        // sys_exit: code -> never returns
-        82 => {
-            let code = args[0].to_int();
-            std::process::exit(code);
-        }
-        // close_out: channel -> unit
-        52 => {
-            let _channel = args[0].to_int();
-            Ok(Value::unit())
-        }
-        // sys_open: path, flags, mode -> fd
-        79 => {
-            // Simplified: return a dummy fd
-            Ok(Value::from_int(3))
-        }
-        // input_int: channel -> int
-        55 => {
-            Ok(Value::from_int(0))
-        }
-        // input_char: channel -> char
-        54 => {
-            Ok(Value::from_int(0))
-        }
-        _ => Err(ZAMError::InvalidPrimitive(idx)),
     }
 }
+
+/// Helper: extract a double from the first argument
+/// Accepts both integers (converted) and float blocks
+fn extract_double(heap: &Heap, args: &[Value]) -> f64 {
+    args.first().map(|v| {
+        if v.is_int() {
+            v.to_int() as f64
+        } else {
+            // Float block - read from heap
+            let addr = HeapAddr(v.to_block());
+            heap.get(addr).and_then(|block| {
+                block.get(0).map(|bits| bits.to_float_bits())
+            }).unwrap_or(0.0)
+        }
+    }).unwrap_or(0.0)
+}
+
+/// Helper: extract a double from a specific argument index
+/// Accepts both integers (converted) and float blocks
+fn extract_double_at(heap: &Heap, args: &[Value], idx: usize) -> f64 {
+    args.get(idx).map(|v| {
+        if v.is_int() {
+            v.to_int() as f64
+        } else {
+            let addr = HeapAddr(v.to_block());
+            heap.get(addr).and_then(|block| {
+                block.get(0).map(|bits| bits.to_float_bits())
+            }).unwrap_or(0.0)
+        }
+    }).unwrap_or(0.0)
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,7 @@ module ZAM where
 import Control.Monad.State
 import Control.Monad.Writer
 import Data.List (sortBy)
+import Debug.Trace (trace)
 import Data.Map (Map)
 import qualified Data.Map as M
 import Data.Vector (Vector)
@@ -361,12 +362,15 @@ compExpr staticFail (LFunction body) code = do
 -- Let 绑定（多参数）
 compExpr staticFail (LLet args body) code = do
     let code1 = if isReturn code then code else KEndLet (length args) : code
+    let n = length args
     let go [] = compExpr staticFail body code1
         go (exp:rest) = do
             restCode <- go rest
             -- Adjust variable indices: RHS expressions should not see the
-            -- current let binding as active yet (it hasn't been pushed)
-            let adjustedExp = adjustVars exp (KLet : restCode)
+            -- current let binding as active yet (it hasn't been pushed).
+            -- Only count up to n KLets (for this let's args), not all
+            -- subsequent nested lets.
+            let adjustedExp = adjustVars n exp (KLet : restCode)
             compExpr staticFail adjustedExp (KLet : restCode)
     go args
 
@@ -662,30 +666,27 @@ compExpList (exp:rest) code = do
 -- Solution: Build the code manually since we know the exact instructions
 compExpListCCall :: [Lambda] -> Code -> CompileM Code
 compExpListCCall [] code = return code
-compExpListCCall [exp] code = compExpr noLabel (adjustVars exp code) code
-compExpListCCall [arg1, arg2] code = do
-    -- We want: arg2_code, PUSH, arg1_code, KCCall, code
-    -- Since compExpr prepends, we need to build backwards
-    -- Build arg1's code separately and prepend it
-    arg1Instrs <- compileArg arg1
-    arg2Instrs <- compileArg arg2
-    return $ arg2Instrs ++ [KPush] ++ arg1Instrs ++ code
+compExpListCCall [exp] code = compExpr noLabel exp code
+compExpListCCall args code = do
+    -- C_CALLn expects: accu = first arg, asp[0..] = remaining args in order
+    -- We compile args in reverse order, interleaving PUSH:
+    -- argN_code, PUSH, arg{N-1}_code, PUSH, ..., arg2_code, PUSH, arg1_code, KCCall, code
+    -- Note: adjustVars is already applied by LLet compilation, so we don't apply it again here
+    argInstrs <- mapM compileArg (reverse args)
+    return $ interleavePush argInstrs ++ code
   where
     compileArg (LConst sc) = return [KQuote sc]
-    -- For LVar n: we need to adjust the index because when this C call runs,
-    -- only outer bindings are active. The variable index from the parser
-    -- assumes all enclosing lets are active, but we're evaluating a let RHS
-    -- where the current let binding hasn't been pushed yet.
-    -- We detect this by checking if the continuation has a KLet - if so,
-    -- we decrement the index to account for the not-yet-active binding.
-    compileArg (LVar n) = return [KAccess (adjustIndex n code)]
-    compileArg _ = error "CCall arg must be constant or variable"
+    compileArg (LVar n) = return [KAccess n]
+    compileArg e = do
+        -- For complex expressions, compile them normally
+        c <- compExpr noLabel e []
+        return c
     
-    -- Adjust variable index based on how many KLet instructions will follow
-    -- the C call (these represent bindings that aren't active yet)
-    adjustIndex n c = max 0 (n - countPendingLets c)
--- For now, only support up to 2 args
-compExpListCCall _ _ = error "CCall with >2 args not fully supported"
+    -- Interleave PUSH between argument instruction sequences
+    -- First arg has no PUSH before it, rest have PUSH
+    interleavePush [] = []
+    interleavePush [is] = is
+    interleavePush (is:rest) = is ++ [KPush] ++ interleavePush rest
 
 -- Count KLet instructions in the continuation (these are pending bindings)
 countPendingLets :: Code -> Int
@@ -693,19 +694,21 @@ countPendingLets [] = 0
 countPendingLets (KLet : rest) = 1 + countPendingLets rest
 countPendingLets (_ : rest) = countPendingLets rest
 
--- Adjust variable indices in an expression based on pending lets
-adjustVars :: Lambda -> Code -> Lambda
-adjustVars exp code =
-    let pending = countPendingLets code
+-- Adjust variable indices in an expression based on pending lets.
+-- Only counts up to maxPending KLets, so that nested lets don't over-adjust.
+adjustVars :: Int -> Lambda -> Code -> Lambda
+adjustVars maxPending exp code =
+    let pending = min maxPending (countPendingLets code)
     in if pending == 0 then exp else adjust pending exp
   where
     adjust :: Int -> Lambda -> Lambda
     adjust p (LVar n) = LVar (max 0 (n - p))
     adjust _ e@(LConst _) = e
     adjust p (LApply f args) = LApply (adjust p f) (map (adjust p) args)
-    adjust p (LFunction body) = LFunction (adjust p body)
-    adjust p (LLet rhss body) = LLet (map (adjust p) rhss) (adjust p body)
-    adjust p (LLetRec defs body) = LLetRec (map (\(e, sz) -> (adjust p e, sz)) defs) (adjust p body)
+    -- Don't recurse into binding constructs - their variables have local scope
+    adjust _ e@(LFunction _) = e
+    adjust _ e@(LLet _ _) = e
+    adjust _ e@(LLetRec _ _) = e
     adjust p (LPrim prim args) = LPrim prim (map (adjust p) args)
     adjust p (LCCall name arity args) = LCCall name arity (map (adjust p) args)
     adjust p (LCond arg cases) = LCond (adjust p arg) (map (\(c, e) -> (c, adjust p e)) cases)
@@ -835,11 +838,10 @@ compileRest code = do
     case m of
         Nothing -> return code
         Just (exp, lbl) -> do
-            -- For function bodies, we need to add KGrab to capture the argument
-            -- The exp here is the raw body, not wrapped in LFunction, so we add GRAB manually
+            -- Compile function body with KReturn context
             expCode <- compExpr noLabel exp (KReturn : code)
-            -- First argument is passed in cache by APPLY, no GRAB needed for single-arg functions
-            let funcCode = expCode
+            -- Always add KGrab - function entry point must consume its argument
+            let funcCode = KGrab : expCode
             restCode <- compileRest (KLabel lbl : funcCode)
             return restCode
 

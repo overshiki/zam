@@ -344,6 +344,23 @@ primitiveIndex name = case name of
     "sys_open" -> 79
     "close_out" -> 52
     "sys_time" -> 83
+    -- Math primitives (index range 100-119)
+    "exp" -> 100
+    "log" -> 101
+    "sqrt" -> 102
+    "pow" -> 103
+    "sin" -> 104
+    "cos" -> 105
+    "tan" -> 106
+    "log10" -> 118
+    "abs_float" -> 117
+    "int_of_float" -> 107
+    "float_of_int" -> 108
+    -- Array primitives
+    "make_array" -> 200
+    "array_get" -> 201
+    "array_set" -> 202
+    "array_length" -> 203
     _ -> error $ "Unknown primitive: " ++ name
 
 emitCCall :: String -> Int -> EmitM ()

@@ -59,6 +59,13 @@ matchInt = satisfy isInt >>= \case
     where isInt (TokInt _) = True
           isInt _ = False
 
+matchFloat :: Parser Double
+matchFloat = satisfy isFloat >>= \case
+    TokFloat f -> return f
+    _ -> error "not a float"
+    where isFloat (TokFloat _) = True
+          isFloat _ = False
+
 -- Variable scoping
 withScope :: Scope -> Parser a -> Parser a
 withScope newScope p = Parser $ \st -> 
@@ -69,7 +76,8 @@ withScope newScope p = Parser $ \st ->
 addBindings :: [String] -> Scope -> Scope
 addBindings names scope = 
     let shifted = M.map (+ length names) scope
-    in foldr (\(n, i) m -> M.insert n i m) shifted (zip names [0..])
+    -- Assign indices in reverse order: last arg (innermost) gets 0
+    in foldr (\(n, i) m -> M.insert n i m) shifted (zip (reverse names) [0..])
 
 lookupVar :: String -> Parser Int
 lookupVar name = Parser $ \st -> 
@@ -178,10 +186,14 @@ parseAddSub :: Parser Lambda
 parseAddSub = chainl parseMulDiv op
     where op = (match TokPlus >> return (\l r -> LPrim PAddInt [l, r]))
            <|> (match TokMinus >> return (\l r -> LPrim PSubInt [l, r]))
+           <|> (match TokPlusDot >> return (\l r -> LPrim PAddFloat [l, r]))
+           <|> (match TokMinusDot >> return (\l r -> LPrim PSubFloat [l, r]))
 
 parseMulDiv :: Parser Lambda
 parseMulDiv = chainl parseApp op
     where op = (match TokStar >> return (\l r -> LPrim PMulInt [l, r]))
+           <|> (match TokStarDot >> return (\l r -> LPrim PMulFloat [l, r]))
+           <|> (match TokSlashDot >> return (\l r -> LPrim PDivFloat [l, r]))
 
 chainl :: Parser a -> Parser (a -> a -> a) -> Parser a
 chainl p op = do x <- p; rest x
@@ -217,8 +229,10 @@ parseVar = do
 
 parseConst :: Parser Lambda
 parseConst = do
-    n <- matchInt
-    return $ LConst $ SCAtom $ ACInt n
+    (do n <- matchInt
+        return $ LConst $ SCAtom $ ACInt n)
+    <|> (do f <- matchFloat
+            return $ LConst $ SCAtom $ ACFloat f)
 
 -- Utility
 sepBy1 :: Parser a -> Parser b -> Parser [a]

@@ -95,3 +95,5 @@ Thumbs.db
 *.orig
 
 research
+docs/.obsidian
+agda/_build

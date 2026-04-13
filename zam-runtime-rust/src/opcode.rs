@@ -134,7 +134,12 @@ pub enum Opcode {
     GtInt = 96,
     LeInt = 97,
     GeInt = 98,
-    
+
+    // Float operations (101-103)
+    FloatOp = 101,
+    IntOfFloat = 102,
+    EqFloat = 103,
+
     // Unknown opcode
     #[num_enum(catch_all)]
     Unknown(u8),
@@ -237,6 +242,9 @@ impl Opcode {
             Opcode::GtInt => "GTINT",
             Opcode::LeInt => "LEINT",
             Opcode::GeInt => "GEINT",
+            Opcode::FloatOp => "FLOATOP",
+            Opcode::IntOfFloat => "INTOFFLOAT",
+            Opcode::EqFloat => "EQFLOAT",
             Opcode::Unknown(_) => "UNKNOWN",
         }
     }

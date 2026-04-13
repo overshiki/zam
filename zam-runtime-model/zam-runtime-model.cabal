@@ -4,9 +4,12 @@ version:            0.1.0.0
 synopsis:           Haskell model of the ZINC Abstract Machine runtime
 description:
   A reference implementation of the Caml Light ZAM runtime in Haskell,
-  suitable for differential testing, verification, and teaching.
-  Provides a complete interpreter with value representation, heap management,
-  stack operations, and full opcode dispatch.
+  with both handwritten and Agda-verified versions.
+  
+  Provides:
+  - Handwritten interpreter for performance and flexibility
+  - Agda-extracted verified interpreter for correctness
+  - Common API for differential testing
 
 license:            MIT
 author:             ZAM Team
@@ -18,6 +21,9 @@ build-type:         Simple
 common warnings
     ghc-options: -Wall
 
+-- ============================================================================
+-- Library: Common types and API
+-- ============================================================================
 library
     import:           warnings
     exposed-modules:  RuntimeModel
@@ -25,14 +31,22 @@ library
                       RuntimeModel.Stacks
                       RuntimeModel.Heap
                       RuntimeModel.Interpreter
+                      RuntimeModel.Common.Types
+                      RuntimeModel.Common.API
+                      RuntimeModel.Verified
     build-depends:    base ^>=4.18.3.0,
                       bytestring,
                       containers,
                       mtl,
-                      binary
+                      binary,
+                      text,
+                      zam-verified-runtime
     hs-source-dirs:   src
     default-language: Haskell2010
 
+-- ============================================================================
+-- Test suite
+-- ============================================================================
 test-suite runtime-tests
     import:           warnings
     type:             exitcode-stdio-1.0

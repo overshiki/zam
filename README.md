@@ -90,8 +90,12 @@ cabal run zam data/factorial.ml
 # Run with the Rust runtime (recommended — fast and reliable)
 cabal run zam -- --runtime rust data/factorial.ml
 
-# Run with the Haskell model (full execution trace)
+# Run with the Haskell model (handwritten, full execution trace)
 cabal run zam -- --runtime haskell data/factorial.ml
+
+# Run with the Agda-extracted verified runtime
+# Note: The Agda runtime currently supports a subset of instructions
+cabal run zam -- --runtime haskell --agda data/factorial.ml
 
 # Run built-in examples with Rust runtime
 cabal run zam -- --runtime rust
@@ -120,15 +124,20 @@ cargo test --workspace
 
 ## Supported Language Features
 
-- **Values**: Integer constants, variables
-- **Arithmetic**: `+`, `-`, `*`, with proper precedence
+- **Values**: Integer constants, variables, float values (via `float_of_int`)
+- **Arithmetic**: `+`, `-`, `*`, `/` with proper precedence
+- **Float arithmetic**: `+.`, `-.`, `*.`, `/.` for floating-point operations
 - **Comparisons**: `<`, `<=`, `>`, `>=`, `=`
 - **Conditionals**: `if` ... `then` ... `else`
 - **Let bindings**: `let x = expr in expr`
 - **Recursive functions**: `let rec f x = expr in expr`
+- **Multi-parameter functions**: `let add a b = fun a b -> a + b` and recursive multi-parameter functions
 - **Anonymous functions**: `fun x -> expr`
 - **Function application**: `f arg`
-- **C primitive calls**: `ccall name arity args...` (e.g., `ccall sys_time 0`, `ccall open_descriptor 1 1`, `ccall output_int 2 stdout 42`)
+- **C primitive calls**: `ccall name arity args...` (e.g., `ccall sys_time 0`, `ccall output_int 2 stdout 42`)
+- **Math primitives**: `ccall exp 1`, `ccall log 1`, `ccall sqrt 1`, `ccall pow 2`, `ccall sin 1`, `ccall cos 1`, `ccall tan 1`, `ccall log10 1`, `ccall abs_float 1`
+- **Float conversions**: `ccall float_of_int 1`, `ccall int_of_float 1`
+- **Array primitives**: `ccall make_array 2 size init`, `ccall array_get 2 arr idx`, `ccall array_set 3 arr idx val`, `ccall array_length 1 arr`
 
 ---
 
@@ -151,6 +160,46 @@ let x = 1 in x + 2
 ### Functions
 ```ocaml
 let add x y = x + y in add 3 4
+```
+
+### Gaussian Kernel (Arrays + Floats + Recursion)
+```ocaml
+let rec gaussian x =
+  let x_float = ccall float_of_int 1 x in
+  let neg_one = ccall float_of_int 1 (0 - 1) in
+  let two = ccall float_of_int 1 2 in
+  let x2 = x_float *. x_float in
+  let neg_x2 = neg_one *. x2 in
+  let neg_x2_div_2 = neg_x2 /. two in
+  ccall exp 1 neg_x2_div_2
+in
+let rec fill_range arr idx size =
+  if idx >= size then arr
+  else
+    let _ = ccall array_set 3 arr idx idx in
+    fill_range arr (idx + 1) size
+in
+let rec apply_gaussian src dst idx size =
+  if idx >= size then dst
+  else
+    let x = ccall array_get 2 src idx in
+    let y = gaussian x in
+    let _ = ccall array_set 3 dst idx y in
+    apply_gaussian src dst (idx + 1) size
+in
+let rec sum_array arr idx size acc =
+  if idx >= size then acc
+  else
+    let x = ccall array_get 2 arr idx in
+    let x_int = ccall int_of_float 1 x in
+    sum_array arr (idx + 1) size (acc + x_int)
+in
+let n = 5 in
+let src = ccall make_array 2 (n + 1) (ccall float_of_int 1 0) in
+let _ = fill_range src 0 (n + 1) in
+let dst = ccall make_array 2 (n + 1) (ccall float_of_int 1 0) in
+let _ = apply_gaussian src dst 0 (n + 1) in
+sum_array dst 0 (n + 1) 0
 ```
 
 ---
@@ -228,6 +277,9 @@ Ready-to-run example programs are in the `data/` directory:
 | File | Description |
 |------|-------------|
 | `factorial.ml` | Recursive factorial function |
+| `gaussian.ml` | Discrete Gaussian with recursion |
+| `gaussian_kernel.ml` | Gaussian kernel with arrays and floats |
+| `gaussian_kernel_full.ml` | Full Gaussian kernel example |
 | `arith.ml` | Basic arithmetic with operator precedence |
 | `ifelse.ml` | Conditional expression |
 | `add.ml` | Two-argument function |
@@ -242,8 +294,11 @@ Run any example with:
 # With Rust runtime (recommended — fast and reliable)
 cabal run zam -- --runtime rust data/factorial.ml
 
-# With Haskell runtime (full execution trace)
+# With Haskell runtime (handwritten, full execution trace)
 cabal run zam -- --runtime haskell data/factorial.ml
+
+# With Agda-extracted verified runtime (subset of instructions)
+cabal run zam -- --runtime haskell --agda data/factorial.ml
 
 # With C runtime (default — vintage, may crash on recursion)
 cabal run zam data/factorial.ml
@@ -346,6 +401,13 @@ Compile and run ML source files:
 # Compile and run with Rust runtime (recommended)
 cabal run zam -- --runtime rust data/factorial.ml
 
+# Compile and run with Haskell handwritten runtime
+cabal run zam -- --runtime haskell data/factorial.ml
+
+# Compile and run with Agda-extracted verified runtime
+# Note: Agda runtime currently supports a subset of instructions
+cabal run zam -- --runtime haskell --agda data/factorial.ml
+
 # Compile and run with C runtime (default)
 cabal run zam data/factorial.ml
 
@@ -375,6 +437,9 @@ These are ML source files for testing the compiler:
 | `data/arith.ml` | Complex arithmetic | Operator precedence |
 | `data/compare.ml` | Comparison operators | <, <=, >, >= |
 | `data/factorial.ml` | Recursive factorial | Recursion, conditionals |
+| `data/gaussian.ml` | Discrete Gaussian function | Recursion, conditionals |
+| `data/gaussian_kernel.ml` | Gaussian kernel (floats + arrays) | Multi-param recursion, arrays, floats |
+| `data/gaussian_kernel_full.ml` | Full Gaussian kernel | Arrays, floats, math primitives |
 | `data/fun.ml` | Anonymous functions | `fun x -> expr` |
 | `data/ifelse.ml` | Conditionals | if-then-else |
 | `data/power.ml` | Recursive power (2^n) | Recursion |
@@ -392,20 +457,24 @@ The compiler follows the ZINC (ZINC Is Not Caml) abstract machine design:
 
 ### Three-Runtime Comparison
 
-| Feature | Haskell Model | Rust Runtime | C Runtime |
-|---------|--------------|--------------|-----------|
-| **Language** | Haskell | Rust | C |
-| **Purpose** | Verification / Reference | Production / Performance | Historical |
-| **Memory Safety** | ✅ GC | ✅ Borrow checker | ❌ Manual |
-| **Performance** | Baseline | ~114× faster | ~105× faster |
-| **Reliability** | 100% | 100% | ~74% |
-| **Trace Output** | Full | Medium | Minimal |
+| Feature | Haskell Model (Handwritten) | Haskell Model (Agda) | Rust Runtime | C Runtime |
+|---------|----------------------------|---------------------|--------------|-----------|
+| **Language** | Haskell | Haskell (from Agda) | Rust | C |
+| **Purpose** | Verification / Reference | Formal Verification | Production / Performance | Historical |
+| **Memory Safety** | ✅ GC | ✅ GC | ✅ Borrow checker | ❌ Manual |
+| **Performance** | Baseline | ~90% of baseline | ~114× faster | ~105× faster |
+| **Reliability** | 100% | 100% | 100% | ~74% |
+| **Trace Output** | Full | Full | Medium | Minimal |
+| **Float Support** | ✅ Boxed | ❌ Partial | ✅ Boxed | ✅ Boxed |
+| **Array Primitives** | ❌ | ❌ | ✅ | ✅ |
+| **Math Primitives** | ❌ | ❌ | ✅ | ✅ |
+| **Verification** | Tested | Machine-checked | Tested | Legacy |
 
 ### Differential Testing Architecture
 
 The project includes a unique verification approach using a Haskell runtime model to find bugs through differential testing:
 
-1. **Haskell Runtime Model** (`zam-runtime-model/`): A clean-room implementation of the ZAM interpreter in Haskell
+1. **Haskell Runtime Model** (`zam-runtime-model/`): A clean-room implementation of the ZAM interpreter in Haskell, with both handwritten and Agda-extracted variants
 2. **Rust Runtime** (`zam-runtime-rust/`): A memory-safe, high-performance implementation in Rust
 3. **C Runtime** (`zam-runtime-c/`): The original Caml Light runtime with tracing instrumentation
 4. **Trace Comparison** (`test-suite/DifferentialTest.hs`): Automated comparison of execution traces across all three
@@ -450,6 +519,10 @@ This approach successfully identified and helped fix several bugs:
 | **Negative Integer Decoding** | `longVal` didn't handle sign extension | Convert through `Int64` |
 | **Closure Comparison** | BRANCHIFGT compared `n > closure_ptr` | Treat block pointers as 0 |
 | **Branch Offset** | Off-by-2 error in branch target | Corrected offset math |
+| **Float Boxing** | Raw float bits collided with integer tag (LSB=1) | Box floats as `TAG_DOUBLE` heap blocks |
+| **Multi-param GRAB** | Functions compiled without `KGrab` prefix | Always emit `KGrab` in `compileRest` |
+| **Partial Application** | `APPLY` consumed arg before `GRAB` | Leave arg on stack for `GRAB` |
+| **Recursion Scope** | `adjustVars` double-adjusted `LLet` RHSs | Added `maxPending` parameter, skip `LFunction` bodies |
 
 #### Test Results
 
