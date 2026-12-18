@@ -26,7 +26,7 @@ module RuntimeModel.Values (
     DecodedValue(..), decodeValue,
     
     -- * Float support
-    floatTag, encodeFloatVal, decodeFloatVal,
+    floatTag, doubleWosize, doubleToBits, bitsToDouble,
     
     -- * Constants
     closureTag, closureWosize, markValue, noScanTag
@@ -35,7 +35,7 @@ module RuntimeModel.Values (
 import Data.Word (Word8, Word64)
 import Data.Int (Int64)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
-import Unsafe.Coerce (unsafeCoerce)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 
 -- | Tagged pointer representation matching C runtime
 -- LSB = 1 means immediate integer
@@ -138,19 +138,25 @@ data DecodedValue
     | DVClosure Closure
     deriving (Eq, Show)
 
--- | Float tag (Double_tag = 253 in Caml Light)
+-- | Float tag (@Double_tag@ = @No_scan_tag + 2@ in mlvalues.h).  A float is a
+-- heap block of one word holding the IEEE-754 bits, at or above
+-- 'noScanTag', so the collector copies it verbatim and never scans it.
 floatTag :: Tag
-floatTag = 253
+floatTag = 254
 
--- | Encode a float as a heap block value
--- Stores the raw IEEE-754 bits in a block with floatTag
-encodeFloatVal :: Double -> Value
-encodeFloatVal d = Value (unsafeCoerce d :: Word64)
+-- | Size of a float block in words (@Double_wosize@; one 64-bit word here).
+doubleWosize :: Int
+doubleWosize = 1
 
--- | Decode float bits from a value
--- The value should be the raw bits stored in a float block's field
-decodeFloatVal :: Value -> Double
-decodeFloatVal (Value w) = unsafeCoerce w :: Double
+-- | The single raw word of a 'floatTag' block for a double (@copy_double@ in
+-- mlvalues.h).  Only valid as a field of a 'floatTag' block: a raw double is
+-- not a 'Value' the rest of the runtime may hold.
+doubleToBits :: Double -> Value
+doubleToBits = Value . castDoubleToWord64
+
+-- | Read the double back out of a 'floatTag' block's field.
+bitsToDouble :: Value -> Double
+bitsToDouble (Value w) = castWord64ToDouble w
 
 -- | Decode a value given the heap context
 -- Note: This is a simplified version - in full model would lookup in heap

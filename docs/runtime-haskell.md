@@ -323,7 +323,6 @@ data ZAMState = ZAMState {
     zamHeap       :: Heap,
     zamCode       :: BS.ByteString,
     zamGlobals    :: [Value],
-    zamClosures   :: [(CodeAddr, [Value])],  -- ^ Closure registry
     
     -- Metadata
     zamStepCount  :: Int,

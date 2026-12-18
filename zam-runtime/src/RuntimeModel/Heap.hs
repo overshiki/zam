@@ -39,6 +39,8 @@ module RuntimeModel.Heap (
     heapAlloc,
     heapAllocSmall,
     youngRoom,
+    heapAllocDouble,
+    heapGetDouble,
 
     -- * Minor collection (minor_gc.c)
     oldify,
@@ -89,7 +91,7 @@ import Data.List (foldl', mapAccumL)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Bits (shiftL, shiftR, (.|.))
-import RuntimeModel.Values (Value(..), isInt, isBlock, Header(..), Color(..), Tag, Block(..), closureTag, Addr(..), CodeAddr, addrValue, blockAddr, noScanTag)
+import RuntimeModel.Values (Value(..), isInt, isBlock, Header(..), Color(..), Tag, Block(..), closureTag, floatTag, doubleWosize, doubleToBits, bitsToDouble, Addr(..), CodeAddr, addrValue, blockAddr, noScanTag)
 
 -- ============================================================================
 -- Caml Light heap parameters
@@ -439,6 +441,27 @@ heapAllocSmall heap@Heap{..} size tag fields
         -- The nursery is full and the caller did not collect: put the block
         -- in the old generation so that nothing is lost.
         heapAlloc heap size tag fields
+
+-- | Box a double the way Caml Light does (@copy_double@ in mlvalues.h):
+-- @Alloc_small(res, Double_wosize, Double_tag); Store_double_val(res, d)@.
+-- The caller picks the allocation path (the interpreter's 'allocFloat' goes
+-- through the nursery); this is the old-generation step.
+heapAllocDouble :: Heap -> Double -> (Heap, Value)
+heapAllocDouble heap d =
+    let (addr, heap') = heapAlloc heap doubleWosize floatTag [doubleToBits d]
+    in (heap', addrValue addr)
+
+-- | Read a boxed double back out of the heap.  Nothing when the value is not a
+-- pointer to a 'floatTag' block (in particular, never for an integer).
+heapGetDouble :: Heap -> Value -> Maybe Double
+heapGetDouble heap v
+    | isBlock v = case heapLookup heap (blockAddr v) of
+        Just block
+            | hTag (bHeader block) == floatTag -> case bFields block of
+                (w:_) -> Just (bitsToDouble w)
+                _     -> Nothing
+        _ -> Nothing
+    | otherwise = Nothing
 
 -- ============================================================================
 -- Minor collection (minor_gc.c)

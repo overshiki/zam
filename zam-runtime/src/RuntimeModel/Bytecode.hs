@@ -42,8 +42,8 @@ import qualified Data.ByteString.Lazy as BSL
 import Data.Word (Word8, Word32)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 
-import RuntimeModel.Heap (Heap, emptyHeap, heapAlloc)
-import RuntimeModel.Values (Addr(..), Value(..), encodeFloatVal, valLong)
+import RuntimeModel.Heap (Heap, emptyHeap, heapAlloc, heapAllocDouble)
+import RuntimeModel.Values (Addr(..), Value(..), valLong, addrValue)
 
 -- ============================================================================
 -- Global values
@@ -111,7 +111,10 @@ getGlobalValue heap = do
             return (valLong (fromIntegral i), heap)
           | tag == floatTag -> do
             w <- getWord64be
-            return (encodeFloatVal (castWord64ToDouble w), heap)
+            -- A float global is a boxed Double_tag block, not raw bits in a
+            -- value: the bits would be indistinguishable from an integer.
+            let (heap', v) = heapAllocDouble heap (castWord64ToDouble w)
+            return (v, heap')
           | tag == atomTag -> do
             t <- getWord8
             return (Value ((fromIntegral t `shiftL` 2) .|. 2), heap)
@@ -120,7 +123,7 @@ getGlobalValue heap = do
             n <- fromIntegral <$> getWord32be :: Get Int
             (fields, heap') <- getFields n heap []
             let (addr, heap'') = heapAlloc heap' n t fields
-            return (Value (fromIntegral (unAddr addr) * 2), heap'')
+            return (addrValue addr, heap'')
           | otherwise ->
             fail ("unknown global value tag " ++ show tag)
   where

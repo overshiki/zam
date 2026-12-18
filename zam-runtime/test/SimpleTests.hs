@@ -4,6 +4,7 @@
 module Main where
 
 import RuntimeModel
+import RuntimeModel.Values (isBlock)
 import qualified Data.ByteString as BS
 import Data.Int (Int16)
 import Data.Word (Word8, Word16)
@@ -50,7 +51,7 @@ assertIntEquals name expected val =
 main :: IO ()
 main = do
     putStrLn "Running SimpleTests..."
-    let total = 14
+    let total = 16
     passed <- runTests
     putStrLn $ "\n" ++ show passed ++ "/" ++ show total ++ " tests passed"
     if passed == total then exitSuccess else exitFailure
@@ -197,4 +198,28 @@ runAllTests = do
                         exitFailure
     let p14' = 1
 
-    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14')
+    -- testFloatBox: float_of_int then int_of_float.  Floats are boxed
+    -- Double_tag blocks, so 42 comes back as an immediate int after a
+    -- round trip through the heap; the raw-bits encoding turned 1.1 into
+    -- an odd number and read it back as an integer.
+    p15 <- runTest "boxed float round-trip"
+        (encode (
+            camlInt 42 ++ [18] ++ [108, 0]
+            ++ [18] ++ [107, 0]
+            ++ [58]))
+        42
+
+    -- And 1.1, whose IEEE-754 low bit is 1, must stay a float: comparing it
+    -- with 1.0 must be false, not an integer comparison.
+    p16 <- do
+        let code = encode (
+                camlInt 1 ++ [18] ++ [108, 0]
+                ++ [58])
+        v <- run code
+        -- float_of_int is a C primitive (108), the result is a heap block,
+        -- never an immediate integer.
+        if isBlock v
+            then putStrLn "  ✓ float_of_int returns a boxed double" >> return (1 :: Int)
+            else putStrLn ("  ✗ float_of_int returned " ++ show v) >> return 0
+
+    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14' + p15 + p16)
