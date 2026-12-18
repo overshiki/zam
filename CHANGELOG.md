@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Garbage collector following Caml Light's memory model** —
+  `RuntimeModel.Heap` now has a bump-allocated nursery (32 768 words) emptied
+  by promotion-copy into an old generation of 4 KiB pages with a coalescing
+  free list, a populated page table, `oldify`/`minorCollection`, a single
+  endless incremental tricolour mark-and-sweep cycle (`startCycle`,
+  `markSlice`, `sweepSlice`, `majorCollectionSlice`, paced by `percent_free`
+  and words allocated), and the `Modify`/`initialize` write barriers behind a
+  ref table. The interpreter enumerates the ZAM roots (`zamAccu`, `zamAsp`,
+  `zamRsp` frames, `zamEnv`, `zamGlobals`) and routes its stores through the
+  barriers.
+- **Floats are boxed `Double_tag` blocks** holding the IEEE-754 bits
+  (`doubleToBits`/`bitsToDouble`, `heapAllocDouble`/`heapGetDouble`,
+  `allocFloat`/`readDouble`); `encodeFloatVal`/`decodeFloatVal` with
+  `unsafeCoerce` are gone. `int_of_float` now truncates like Caml Light
+  instead of rounding, fixing the wrong float results in `data/float_*.ml`
+  and `data/math_test.ml`.
 - **`RuntimeModel.Bytecode`** — single definition of the `.byt` container
   (`code ++ global data ++ trailer`), global value encoding/decoding and the
   `loadBytecode`/`runBytecodeFile` entry points used by `zam` and the golden
@@ -50,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DifferentialTest.hs`, `TraceCompare.hs`, `run-diff-test.sh`,
   `run-differential-test.sh`, `benchmark.sh`, `perf-measure.sh`,
   `test-stochastic.sh`) — all depended on the C runtime.
+- **`zamClosures` side table** — heap closures are the only closure
+  representation; the untracked `[(CodeAddr, [Value])]` registry in `ZAMState`
+  could not be updated by a moving collector and is gone.
 - **Runtime-specific docs** — `docs/runtime.md`, `docs/runtime-rust.md`,
   `docs/runtime-haskell-agda.md`, `docs/differential-test.md`,
   `docs/two-runtimes-implementation.md`, `docs/using-verified-runtime.md`.

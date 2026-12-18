@@ -62,7 +62,10 @@ defined once in `RuntimeModel.Bytecode` and read back by
 
 - **`runtime-tests`** (`zam-runtime/test/SimpleTests.hs`) — hand-crafted
   bytecode unit tests for the interpreter: constants, environment access,
-  arithmetic, comparisons and branches, loops, stack markers and globals.
+  arithmetic, comparisons and branches, loops, stack markers, globals, and
+  the garbage collector (nursery overflow with promoted roots, a major cycle
+  that bounds the old generation, the write barrier for a young value stored
+  into an old block, boxed floats).
 - **`golden-tests`** (`zam-compiler/test/GoldenTests.hs`) — compiles each
   `data/*.ml` source in-process and runs the assembled bytecode, asserting the
   final value:
@@ -80,9 +83,15 @@ defined once in `RuntimeModel.Bytecode` and read back by
 ## Status
 
 Prototype. All `data/*.ml` programs run to completion; the golden tests pin
-the integer examples above. Some float and array examples still produce
-suspicious values, and partial application (`GRAB` hitting `MARK`) is not
-implemented yet.
+the integer and Gaussian examples above.
+
+The heap follows Caml Light's memory model: a bump-allocated nursery emptied
+by promotion into an old generation of 4 KiB pages with a coalescing free
+list, a minor collector, a write barrier, and a single incremental tricolour
+mark-and-sweep cycle. Floats are boxed `Double_tag` blocks.
+
+Partial application (`GRAB` hitting `MARK`) is not implemented yet, and some
+array examples remain unverified.
 
 ## License
 

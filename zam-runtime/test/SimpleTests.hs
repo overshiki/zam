@@ -51,7 +51,7 @@ assertIntEquals name expected val =
 main :: IO ()
 main = do
     putStrLn "Running SimpleTests..."
-    let total = 16
+    let total = 20
     passed <- runTests
     putStrLn $ "\n" ++ show passed ++ "/" ++ show total ++ " tests passed"
     if passed == total then exitSuccess else exitFailure
@@ -222,4 +222,104 @@ runAllTests = do
             then putStrLn "  ✓ float_of_int returns a boxed double" >> return (1 :: Int)
             else putStrLn ("  ✗ float_of_int returned " ++ show v) >> return 0
 
-    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14' + p15 + p16)
+    -- (a) nursery overflow: 12000 two-field closures (3 words each) fill the
+    -- 32768-word nursery.  Every closure is kept as a root, so each overflow
+    -- promotes all of them; afterwards every root has to be an old-generation
+    -- block and the fields of the promoted copies must be intact.
+    p17 <- do
+        let allocOne k (h, roots, n)
+                | youngRoom h 2 =
+                    let (addr, h') = heapAllocSmall h 2 closureTag [valLong 0, valLong k]
+                    in (h', addrValue addr : roots, n)
+                | otherwise =
+                    let (h', roots') = minorCollection h roots
+                    in allocOne k (h', roots', n + 1)
+            go 0 acc = acc
+            go k acc = go (k - 1) (allocOne k acc)
+            (h, roots, n) = go 12000 (emptyHeap, [], 0)
+            (h', roots') = minorCollection h roots
+            promoted = all (\v -> isBlock v && isInHeap h' (blockAddr v)) roots'
+            fieldSum = sum [ longVal f
+                           | v <- roots', Just f <- [heapLookupField h' (blockAddr v) 1] ]
+            expected = sum [1 .. 12000]
+        if promoted && fieldSum == expected && n >= 1
+            then putStrLn $ "  ✓ nursery overflow promotes every root ("
+                         ++ show n ++ " collections, " ++ show (length roots') ++ " roots)"
+            else do
+                putStrLn $ "  ✗ nursery overflow: promoted=" ++ show promoted
+                         ++ " fieldSum=" ++ show fieldSum ++ " expected=" ++ show expected
+                         ++ " collections=" ++ show n
+                exitFailure
+    let p17' = 1
+
+    -- (b) the major cycle: 3000 old-generation blocks of 50 words, none
+    -- rooted, a full mark-and-sweep every 20 allocations.  Without sweeping
+    -- the chunks would grow to 3000 * 51 words; with it, chunk words and live
+    -- blocks stay bounded.
+    p18 <- do
+        let step (h, i)
+                | i > 3000 = (h, i)
+                | otherwise =
+                    let (_, h1) = heapAlloc h 50 0 [valLong i]
+                        h2 = if i `mod` 20 == 0 then finishMajorCycle h1 [] else h1
+                    in step (h2, i + 1)
+            (hEnd, _) = step (emptyHeap, 1)
+            stats = hStats hEnd
+            chunkWords = hsChunkWords stats
+        if hsMajorCollections stats > 0 && chunkWords < 200000
+            then putStrLn $ "  ✓ major cycle bounds the old generation ("
+                         ++ show (hsMajorCollections stats) ++ " cycles, "
+                         ++ show chunkWords ++ " chunk words for 3000 * 51 allocated)"
+            else do
+                putStrLn $ "  ✗ major cycle: " ++ show stats
+                exitFailure
+    let p18' = 1
+
+    -- (c) write barrier: a young block stored into an old block through
+    -- heapModify goes into the ref table, so emptying the nursery promotes
+    -- it and the old block's field still points at the live copy.
+    _p19 <- do
+        let h0 = emptyHeap
+            (oldAddr, h1) = heapAlloc h0 2 0 [valLong 0, valLong 0]
+            (yAddr, h2) = heapAllocSmall h1 2 0 [valLong 7, valLong 8]
+            h3 = heapModify h2 oldAddr 0 (addrValue yAddr)
+            remembered = not (null (hRefTable h3))
+            (h4, _) = minorCollection h3 [addrValue oldAddr]
+            field = heapLookupField h4 oldAddr 0
+            ok = remembered && case field of
+                Just f | isBlock f && isInHeap h4 (blockAddr f) ->
+                    case (heapLookupField h4 (blockAddr f) 0, heapLookupField h4 (blockAddr f) 1) of
+                        (Just a, Just b) -> longVal a == 7 && longVal b == 8
+                        _ -> False
+                _ -> False
+        if ok
+            then putStrLn "  ✓ write barrier keeps a young block stored in an old block"
+            else do
+                putStrLn $ "  ✗ write barrier: remembered=" ++ show remembered
+                         ++ " refTable=" ++ show (length (hRefTable h3))
+                         ++ " field=" ++ show field
+                exitFailure
+    let p19' = 1
+
+    -- (d) boxed floats: 1.3's IEEE-754 bits are odd (so the old raw-bits
+    -- encoding read it as an immediate integer) and 1.1 must round-trip
+    -- exactly through its Double_tag block.
+    _p20 <- do
+        let (h1, v11) = heapAllocDouble emptyHeap 1.1
+            (h2, v13) = heapAllocDouble h1 1.3
+            oddBit = (unValue (doubleToBits 1.3) .&. 1) == 1
+            ok = oddBit && isBlock v11 && isBlock v13
+                 && not (isInt v13)
+                 && heapGetDouble h2 v11 == Just 1.1
+                 && heapGetDouble h2 v13 == Just 1.3
+        if ok
+            then putStrLn "  ✓ boxed float round-trip of 1.1 and 1.3 (odd bits)"
+            else do
+                putStrLn $ "  ✗ boxed float: oddBit=" ++ show oddBit
+                         ++ " v11=" ++ show v11 ++ " v13=" ++ show v13
+                         ++ " back11=" ++ show (heapGetDouble h2 v11)
+                         ++ " back13=" ++ show (heapGetDouble h2 v13)
+                exitFailure
+    let p20' = 1
+
+    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14' + p15 + p16 + p17' + p18' + p19' + p20')
