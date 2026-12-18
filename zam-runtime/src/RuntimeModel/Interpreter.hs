@@ -51,6 +51,7 @@ module RuntimeModel.Interpreter (
     storeField,
     gcMinor,
     zamRoots,
+    zamRootsList,
     
     -- * Helpers
     advancePC,
@@ -218,6 +219,7 @@ runBytecodeFile cfg bytes action = do
 -- | Execute one step
 step :: ZAM ()
 step = do
+    checkMajorSlice
     pc <- gets zamPc
     code <- gets zamCode
     when (pc >= 0 && pc < BS.length code) $ do
@@ -225,6 +227,17 @@ step = do
         modify $ \s -> s { zamPc = pc + 1 }  -- Advance past opcode
         execute opcode
         modify $ \s -> s { zamStepCount = zamStepCount s + 1 }
+
+-- | @force_major_slice@: once more than a nursery's worth of words has been
+-- allocated since the last slice, collect.  Caml Light polls this signal
+-- between instructions (CHECK_SIGNALS in interp.c) and services it with
+-- @minor_collection()@, which empties the nursery, rescans the ref table and
+-- then advances the major cycle.  It is what keeps a program that allocates
+-- only in the old generation collecting at all.
+checkMajorSlice :: ZAM ()
+checkMajorSlice = do
+    h <- gets zamHeap
+    when (hAllocatedWords h > minorHeapDefault) $ modify gcMinor
 
 -- | Execute instruction by opcode
 execute :: Word8 -> ZAM ()
@@ -419,25 +432,24 @@ allocClosure targetAddr env =
 storeField :: Addr -> Int -> Value -> ZAM ()
 storeField addr idx val = do
     heap <- gets zamHeap
-    let old = maybe val id (heapLookupField heap addr idx)
-        remember = isInHeap heap addr
-                   && isBlock val && isYoung heap (blockAddr val)
-                   && not (isBlock old && isYoung heap (blockAddr old))
-        heap1 = heapStoreField heap addr idx val
-        heap2 = if remember then heapRemember heap1 addr idx else heap1
-    modify $ \s -> s { zamHeap = heap2 }
+    modify $ \s -> s { zamHeap = heapModify heap addr idx val }
 
 -- | The roots of the heap in a ZAM state (Caml Light's @local_roots@ in
 -- roots.c): the accumulator, the argument stack with its MARK sentinels, the
 -- environment saved in every return and trap frame, the current environment
 -- and the globals.
 zamRoots :: ZAMState -> [Value]
-zamRoots s =
-    zamAccu s
-    : filter (/= markValue) (stackToList (zamAsp s))
-    ++ concatMap frameEnv (stackToList (zamRsp s))
-    ++ zamEnv s
-    ++ zamGlobals s
+zamRoots s = zamRootsList (zamAccu s) (zamAsp s) (zamRsp s) (zamEnv s) (zamGlobals s)
+
+-- | The same root set, given the registers separately, so the minor collector
+-- can hand the major collector the roots it has just promoted.
+zamRootsList :: Value -> ArgStack -> RetStack -> [Value] -> [Value] -> [Value]
+zamRootsList accu asp rsp env globals =
+    accu
+    : filter (/= markValue) (stackToList asp)
+    ++ concatMap frameEnv (stackToList rsp)
+    ++ env
+    ++ globals
   where
     frameEnv (FReturn rf) = rfEnv rf
     frameEnv (FTrap tf)   = tfEnv tf
@@ -455,7 +467,7 @@ gcMinor s = s {
     zamRsp = rsp',
     zamEnv = env',
     zamGlobals = globals',
-    zamHeap = heap'
+    zamHeap = heap''
 }
   where
     heap0 = zamHeap s
@@ -465,6 +477,10 @@ gcMinor s = s {
     (heap4, env') = oldifyMany heap3 (zamEnv s)
     (heap5, globals') = oldifyMany heap4 (zamGlobals s)
     heap' = resetNursery (oldifyRefTable heap5)
+    -- The major cycle advances after every minor collection, paced by the
+    -- words allocated since the last slice (@major_collection_slice@ in
+    -- major_gc.c).  The roots it darkens are the ones just promoted.
+    heap'' = majorCollectionSlice heap' (zamRootsList accu' asp' rsp' env' globals')
 
     oldifyOne heap v = let (v', heap') = oldify heap v in (heap', v')
 
@@ -1075,9 +1091,7 @@ execUpdate = do
     
     -- Update the closure in the heap with the recursive environment
     let heap' = if isBlock closure
-        then 
-            let closureAddr = Addr (fromIntegral (unValue closure `div` 2))
-            in heapStoreClosureEnv heap closureAddr newEnv
+        then heapModifyClosureEnv heap (blockAddr closure) newEnv
         else heap
     
     -- Also update the closure storage to use the new environment

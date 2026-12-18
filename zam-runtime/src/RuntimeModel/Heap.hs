@@ -47,6 +47,21 @@ module RuntimeModel.Heap (
     resetNursery,
     minorCollection,
 
+    -- * Major collection (major_gc.c)
+    GCPhase(..),
+    percentFree,
+    sliceMargin,
+    oldHeapWords,
+    darken,
+    startCycle,
+    markSlice,
+    sweepSlice,
+    majorCollectionSlice,
+    finishMajorCycle,
+    heapModify,
+    heapInitialize,
+    heapModifyClosureEnv,
+
     -- * Lookup
     heapLookup,
     heapLookupField,
@@ -140,6 +155,15 @@ data Heap = Heap {
     hPageTable  :: Map Int PageStatus,    -- ^ Page status, keyed by page index
     hBlocks     :: IntMap Block,          -- ^ Block storage, keyed by header address
     hRefTable   :: [(Addr, Int)],         -- ^ Remembered set: old blocks' fields that hold young values
+    hGcPhase    :: GCPhase,               -- ^ Current phase of the major cycle (@gc_phase@)
+    hGrayVals   :: [Value],               -- ^ Gray worklist (@gray_vals@), newest at the head
+    hGrayCount  :: Int,                   -- ^ Number of entries on 'hGrayVals'
+    hGrayLimit  :: Int,                   -- ^ Capacity of the worklist before @realloc_gray_vals@
+    hMarkHp     :: Maybe Addr,            -- ^ Heap-rescan cursor while marking (@markhp@)
+    hSweepHp    :: Maybe Addr,            -- ^ Sweep cursor (@gc_sweep_hp@); 'Nothing' outside a sweep
+    hHeapIsPure :: Bool,                  -- ^ @heap_is_pure@: no gray block below 'hMarkHp'
+    hAllocatedWords :: Int,               -- ^ Words allocated since the last major slice (@allocated_words@)
+    hExtraHeapMemory :: Int,              -- ^ @extra_heap_memory@ (no finalisers: always 0 here)
     hStats      :: HeapStats              -- ^ Allocation statistics
 } deriving (Show, Eq)
 
@@ -148,6 +172,25 @@ data Heap = Heap {
 data PageStatus = NotInHeap | InHeap | InYoung
     deriving (Eq, Show, Ord)
 
+-- | Phase of the major collector (@gc_phase@ in gc.h).  Caml Light runs one
+-- endless mark -> sweep -> mark cycle, never a one-shot stop-the-world pass.
+data GCPhase = PhaseMark | PhaseSweep
+    deriving (Eq, Show)
+
+-- | @Percent_free_def@ in config.h: the share of the old heap the collector
+-- keeps free, which sets how much marking work each slice does.
+percentFree :: Int
+percentFree = 30
+
+-- | @Margin@ in config.h: words of extra work every slice does.
+sliceMargin :: Int
+sliceMargin = 100
+
+-- | @stat_heap_size / 128@: the size above which the gray worklist stops
+-- growing and the collector falls back to rescanning the heap.
+grayValsDivisor :: Int
+grayValsDivisor = 128
+
 data HeapStats = HeapStats {
     hsAllocations      :: Int,   -- ^ Blocks allocated so far, both generations
     hsTotalWords       :: Int,   -- ^ Words handed out so far, header word included
@@ -155,7 +198,9 @@ data HeapStats = HeapStats {
     hsOldAllocs        :: Int,   -- ^ Blocks allocated in the old generation (@alloc_shr@)
     hsChunkWords       :: Int,   -- ^ Words obtained for the old generation
     hsMinorCollections :: Int,   -- ^ Minor collections run so far
-    hsPromotedWords    :: Int    -- ^ Words copied out of the nursery by promotion
+    hsPromotedWords    :: Int,   -- ^ Words copied out of the nursery by promotion
+    hsMajorCollections :: Int,   -- ^ Completed major cycles (mark and sweep)
+    hsMajorWords       :: Int    -- ^ Words of marking and sweeping work done
 } deriving (Show, Eq)
 
 -- | A fresh heap: a nursery of @minorHeapDefault@ words whose pages are marked
@@ -170,7 +215,16 @@ emptyHeap = Heap {
     hPageTable = Map.fromList [ (p, InYoung) | p <- nurseryPages ],
     hBlocks = IntMap.empty,
     hRefTable = [],
-    hStats = HeapStats 0 0 0 0 0 0 0
+    hGcPhase = PhaseMark,
+    hGrayVals = [],
+    hGrayCount = 0,
+    hGrayLimit = 2048,
+    hMarkHp = Nothing,
+    hSweepHp = Nothing,
+    hHeapIsPure = True,
+    hAllocatedWords = 0,
+    hExtraHeapMemory = 0,
+    hStats = HeapStats 0 0 0 0 0 0 0 0 0
 }
   where
     nurseryPages =
@@ -288,15 +342,18 @@ heapFreeBlock heap@Heap{..} addr@(Addr a) =
 -- obtained and added to the free list.  The signature is unchanged from the
 -- single-arena heap, so existing callers keep working.
 --
--- (The C code colours the new block White while a major cycle is sweeping and
--- Black otherwise; until the major collector exists every block is Black.)
+-- As in @alloc_shr@, the new block is coloured Black when the collector is
+-- marking or the address is above the sweep cursor, and White otherwise, so a
+-- block created during a sweep is not freed by that sweep.  The words count
+-- towards @allocated_words@, which paces the major slices.
 heapAlloc :: Heap -> Int -> Tag -> [Value] -> (Addr, Heap)
 heapAlloc heap size tag fields =
     let (addr, heap1) = allocShr heap size
-        block = Block (Header size Black tag) fields
+        block = Block (Header size (allocColor heap1 addr) tag) fields
         stats = hStats heap1
         heap2 = heap1 {
             hBlocks = IntMap.insert (unAddr addr) block (hBlocks heap1),
+            hAllocatedWords = hAllocatedWords heap1 + size + 1,
             hStats = stats {
                 hsAllocations = hsAllocations stats + 1,
                 hsTotalWords  = hsTotalWords stats + size + 1,
@@ -304,6 +361,15 @@ heapAlloc heap size tag fields =
             }
         }
     in (addr, heap2)
+
+-- | Colour of a freshly allocated old-generation block:
+-- @if (gc_phase == Phase_mark || hp >= gc_sweep_hp) Black else White@.
+allocColor :: Heap -> Addr -> Color
+allocColor Heap{..} addr
+    | hGcPhase == PhaseMark = Black
+    | otherwise = case hSweepHp of
+        Just sweep | unAddr addr >= unAddr sweep -> Black
+        _ -> White
 
 -- | Reserve @size@ words of the old generation.  Returns the header address of
 -- a region of @size + 1@ mutually unused words.
@@ -503,6 +569,189 @@ minorCollection heap roots =
     in (resetNursery heap2, roots')
 
 -- ============================================================================
+-- Major collection (major_gc.c)
+-- ============================================================================
+
+-- | Words of the old generation obtained so far (@stat_heap_size@ in C).
+oldHeapWords :: Heap -> Int
+oldHeapWords = hsChunkWords . hStats
+
+-- | @darken@: if the value is a block in the old generation whose header is
+-- White, turn it Gray and put it on the worklist.  Immediates, young blocks,
+-- blocks outside the heap and blocks of any other colour are left alone.
+--
+-- The worklist grows until it reaches @stat_heap_size / 128@; beyond that the
+-- oldest half is dropped and the heap is rescanned instead
+-- (@realloc_gray_vals@), which clears @heap_is_pure@.
+darken :: Heap -> Value -> Heap
+darken heap v
+    | isBlock v
+    , let addr = blockAddr v
+    , isInHeap heap addr
+    , Just (Block hdr fields) <- heapLookup heap addr
+    , hColor hdr == White =
+        let heap1 = heapStore heap addr (Block (hdr { hColor = Gray }) fields)
+            count = hGrayCount heap1 + 1
+            heap2 = heap1 { hGrayVals = v : hGrayVals heap1
+                          , hGrayCount = count }
+        in if count >= hGrayLimit heap1 then reallocGrayVals heap2 else heap2
+    | otherwise = heap
+
+-- | @realloc_gray_vals@: double the worklist while it has not reached
+-- @stat_heap_size / 128@; after that, drop the oldest half and mark the heap
+-- impure so the collector rescans it for the dropped gray blocks.
+reallocGrayVals :: Heap -> Heap
+reallocGrayVals heap@Heap{..}
+    | hGrayLimit < oldHeapWords heap `div` grayValsDivisor =
+        heap { hGrayLimit = hGrayLimit * 2 }
+    | otherwise =
+        let keep = min (hGrayLimit `div` 2) hGrayCount
+        in heap { hGrayVals = take keep hGrayVals
+                , hGrayCount = keep
+                , hHeapIsPure = False }
+
+-- | @start_cycle@: darken the roots and begin marking.  Called when a sweep
+-- completes, so the collector is one endless mark -> sweep -> mark cycle.
+startCycle :: Heap -> [Value] -> Heap
+startCycle heap roots =
+    (foldl' darken heap roots) {
+        hGcPhase = PhaseMark,
+        hMarkHp = Nothing,
+        hSweepHp = Nothing
+    }
+
+-- | The old-generation block whose header is at or after @from@.
+nextOldBlock :: Heap -> Addr -> Maybe (Int, Block)
+nextOldBlock heap@Heap{..} (Addr from) = skip (IntMap.lookupGE from hBlocks)
+  where
+    skip Nothing = Nothing
+    skip (Just (a, blk))
+        | not (isInHeap heap (Addr a)) = skip (IntMap.lookupGE (a + 1) hBlocks)
+        | otherwise = Just (a, blk)
+
+-- | @mark_slice@: do up to @work@ words of marking.  A gray value popped from
+-- the worklist is turned Black and, when its tag is below 'noScanTag', its
+-- fields are darkened.  When the worklist is empty the old heap is rescanned
+-- from 'hMarkHp' for gray blocks; when that is exhausted too the collector
+-- moves on to the sweep phase.
+markSlice :: Int -> Heap -> [Value] -> Heap
+markSlice work0 heap0 _roots = go work0 heap0
+  where
+    go work heap
+      | work <= 0 = heap
+      | hGcPhase heap /= PhaseMark = heap
+      | otherwise = case hGrayVals heap of
+          (v : rest) ->
+              let heap1 = heap { hGrayVals = rest
+                               , hGrayCount = hGrayCount heap - 1 }
+              in case heapLookup heap1 (blockAddr v) of
+                  Just (Block hdr fields)
+                    | isInHeap heap1 (blockAddr v) ->
+                        let heap2 = heapStore heap1 (blockAddr v)
+                                          (Block (hdr { hColor = Black }) fields)
+                            heap3 = if hTag hdr < noScanTag
+                                       then foldl' darken heap2 fields
+                                       else heap2
+                        in go (work - (hWosize hdr + 1)) heap3
+                  _ -> go work heap1
+          [] -> case hMarkHp heap of
+              Just cursor -> case nextOldBlock heap cursor of
+                  Just (a, Block hdr _) ->
+                      let heap1 = heap { hMarkHp = Just (Addr (a + hWosize hdr + 1)) }
+                      in if hColor hdr == Gray
+                           then
+                               let heap2 = heap1 {
+                                       hGrayVals = addrValue (Addr a) : hGrayVals heap1,
+                                       hGrayCount = hGrayCount heap1 + 1
+                                   }
+                               in go work heap2
+                           else go work heap1
+                  Nothing -> go work heap { hMarkHp = Nothing }
+              Nothing
+                | not (hHeapIsPure heap) ->
+                    go work heap { hHeapIsPure = True
+                                 , hMarkHp = Just oldBase }
+                | otherwise -> startSweep heap
+
+-- | Switch from marking to sweeping (@gc_phase = Phase_sweep@,
+-- @gc_sweep_hp = heap_start@).
+startSweep :: Heap -> Heap
+startSweep heap = heap {
+    hGcPhase = PhaseSweep,
+    hSweepHp = Just oldBase,
+    hMarkHp = Nothing,
+    hGrayVals = [],
+    hGrayCount = 0
+}
+
+-- | @sweep_slice@: do up to @work@ words of sweeping over the old generation.
+-- A White block goes back to the free list (a Blue block in C), a Black block
+-- is turned White again; when the heap is exhausted the cycle is complete and
+-- the next one starts with 'startCycle'.
+sweepSlice :: Int -> Heap -> [Value] -> Heap
+sweepSlice work0 heap0 roots = go work0 heap0
+  where
+    go work heap
+      | work <= 0 = heap
+      | hGcPhase heap /= PhaseSweep = heap
+      | otherwise = case hSweepHp heap of
+          Nothing -> finishSweep heap
+          Just cursor -> case nextOldBlock heap cursor of
+              Just (a, Block hdr fields) ->
+                  let work' = work - (hWosize hdr + 1)
+                      heap1 = case hColor hdr of
+                          White -> heapFreeBlock heap (Addr a)
+                          -- Gray is an assertion failure in C; treat like Black.
+                          _ -> heapStore heap (Addr a)
+                                   (Block (hdr { hColor = White }) fields)
+                      heap2 = heap1 { hSweepHp = Just (Addr (a + hWosize hdr + 1)) }
+                  in go work' heap2
+              Nothing -> finishSweep heap
+
+    -- @chunk == NULL@ in C: the sweep is over, count the collection and start
+    -- the next cycle.
+    finishSweep heap =
+        let stats = hStats heap
+            heap1 = heap {
+                hSweepHp = Nothing,
+                hStats = stats { hsMajorCollections = hsMajorCollections stats + 1 }
+            }
+        in startCycle heap1 roots
+
+-- | @major_collection_slice@: whatever work the words allocated since the last
+-- slice justify.  Marking work is
+-- @2 * (100 - percent_free) * (allocated_words * 3 / percent_free / 2) + Margin@
+-- words, sweeping work @200 * (allocated_words * 3 / percent_free / 2) + Margin@.
+majorCollectionSlice :: Heap -> [Value] -> Heap
+majorCollectionSlice heap roots =
+    let tick = hAllocatedWords heap * 3 `div` percentFree `div` 2
+               + 100 * hExtraHeapMemory heap
+        work = case hGcPhase heap of
+            PhaseMark  -> 2 * (100 - percentFree) * tick + sliceMargin
+            PhaseSweep -> 200 * tick + sliceMargin
+        heap1 = case hGcPhase heap of
+            PhaseMark  -> markSlice work heap roots
+            PhaseSweep -> sweepSlice work heap roots
+        stats = hStats heap1
+    in heap1 {
+        hAllocatedWords = 0,
+        hExtraHeapMemory = 0,
+        hStats = stats { hsMajorWords = hsMajorWords stats + hAllocatedWords heap }
+    }
+
+-- | @finish_major_cycle@: run marking and sweeping to the end of the cycle.
+-- The nursery must be empty (a minor collection has just run).
+finishMajorCycle :: Heap -> [Value] -> Heap
+finishMajorCycle heap0 roots =
+    let heap1 = case hGcPhase heap0 of
+            PhaseMark  -> markSlice maxBound heap0 roots
+            PhaseSweep -> heap0
+        heap2 = case hGcPhase heap1 of
+            PhaseSweep -> sweepSlice maxBound heap1 roots
+            PhaseMark  -> heap1
+    in heap2
+
+-- ============================================================================
 -- Lookup and mutation
 -- ============================================================================
 
@@ -541,6 +790,53 @@ heapRemember heap addr idx
     | otherwise = heap { hRefTable = entry : hRefTable heap }
   where
     entry = (addr, idx)
+
+-- | @Modify@ in memory.h, the store barrier.  Store @val@ into field @idx@ of
+-- the block at @addr@, and when the block is in the old generation:
+--
+--   * while the collector is marking, darken the value being overwritten, so
+--     that the marking snapshot stays correct;
+--   * if the new value is a young block and the old value was not, record the
+--     field in the remembered set ('heapRemember') so the next minor
+--     collection promotes it.
+heapModify :: Heap -> Addr -> Int -> Value -> Heap
+heapModify heap addr idx val
+    | not (isInHeap heap addr) = heapStoreField heap addr idx val
+    | otherwise = case heapLookupField heap addr idx of
+        Nothing -> heapStoreField heap addr idx val
+        Just old ->
+            let heap1 = if hGcPhase heap == PhaseMark then darken heap old else heap
+                store = heapStoreField heap1 addr idx val
+            in if isBlock val && isYoung heap1 (blockAddr val)
+                  && not (isBlock old && isYoung heap1 (blockAddr old))
+                 then heapRemember store addr idx
+                 else store
+
+-- | @initialize@ in memory.h: store a value into a freshly allocated old
+-- block.  There is no previous value to darken, so only the young-value half
+-- of 'heapModify' applies.
+heapInitialize :: Heap -> Addr -> Int -> Value -> Heap
+heapInitialize heap addr idx val
+    | isInHeap heap addr && isBlock val && isYoung heap (blockAddr val) =
+        heapRemember (heapStoreField heap addr idx val) addr idx
+    | otherwise = heapStoreField heap addr idx val
+
+-- | Rewrite a closure's environment (a recursive @let@ patching in the
+-- recursive environment) through the barriers: the code pointer in field 0 is
+-- kept, the old environment is darkened while marking, and each new field goes
+-- through 'heapInitialize'.
+heapModifyClosureEnv :: Heap -> Addr -> [Value] -> Heap
+heapModifyClosureEnv heap addr@(Addr a) newEnv =
+    case heapLookup heap addr of
+        Just (Block hdr (codePtr : oldEnv)) ->
+            let heap0 = if hGcPhase heap == PhaseMark
+                          then foldl' darken heap oldEnv
+                          else heap
+                heap1 = heapStore heap0 addr
+                            (Block (hdr { hWosize = 1 + length newEnv })
+                                   (codePtr : newEnv))
+            in foldl' (\h (i, v) -> heapInitialize h addr i v) heap1 (zip [1 ..] newEnv)
+        _ -> heap
 
 -- ============================================================================
 -- Closure operations
