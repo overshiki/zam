@@ -11,16 +11,14 @@ import Control.Monad.Reader
 import Control.Monad.State
 import Data.Bits
 import Debug.Trace
-import Data.List (foldl', foldl')
-import qualified Data.ByteString.Lazy as BSL
+import Data.List (foldl', sortOn)
 import qualified Data.ByteString as BS
-import Data.Binary.Put
 import qualified Data.Map as M
 import Data.Map (Map)
 import qualified Data.Vector as V
 import Data.Word
-import Numeric (showHex)
 
+import RuntimeModel.Bytecode (GlobalValue(..), encodeGlobals, assembleBytecode)
 import ZAM
 
 -- ============================================================================
@@ -505,11 +503,13 @@ emitPhraseWithStop phr = emitPhrase phr >> out stop
 -- Slot collection
 -- ============================================================================
 
+-- | Constants that the emitter loads with a single instruction (CONSTBYTE,
+-- CONSTSHORT or ATOM) and which therefore need no global slot.
 canInline :: StructConstant -> Bool
-canInline (SCAtom (ACInt i))     = i >= -1 && i <= 127
-canInline (SCAtom (ACChar c))    = fromEnum c >= -1 && fromEnum c <= 127
-canInline (SCBlock (ConstrRegular t _) []) = t < 10
-canInline _                      = False
+canInline (SCAtom (ACInt i))  = i >= -16384 && i <= 16383
+canInline (SCAtom (ACChar c)) = fromEnum c >= -16384 && fromEnum c <= 16383
+canInline (SCBlock (ConstrRegular _ _) []) = True
+canInline _                   = False
 
 collectSlots :: Code -> SlotMap
 collectSlots code = go code M.empty
@@ -520,135 +520,65 @@ collectSlots code = go code M.empty
         KSetGlobal q -> go rest (insertSlot (SlotGlobal q) m)
         KQuote sc | canInline sc -> go rest m
                   | otherwise    -> go rest (insertSlot (SlotLiteral sc) m)
+        KTest tst _ -> go rest (foldl' insertTestLiteral m (testLiterals tst))
         _ -> go rest m
+
+    insertTestLiteral mp sc
+        | canInline sc = mp
+        | otherwise    = insertSlot (SlotLiteral sc) mp
+
+    testLiterals (PIntTest (PTNoteqImm a))    = [SCAtom a]
+    testLiterals (PFloatTest (PTNoteqImm f))  = [SCAtom f]
+    testLiterals (PStringTest (PTNoteqImm s)) = [SCAtom s]
+    testLiterals _                            = []
 
     insertSlot k mp = case M.lookup k mp of
         Just _  -> mp
         Nothing -> M.insert k (M.size mp) mp
 
 -- ============================================================================
--- Global data serialization (fast extern format, 64-bit little-endian)
+-- Global data serialization (ZAM format, see RuntimeModel.Bytecode)
 -- ============================================================================
 
-data Value
-    = VInt Int
-    | VAtom Int
-    | VBlock Int [Value]
-    deriving (Eq, Ord, Show)
+-- | Initial value of one global slot: the constant for a literal slot, unit
+-- for a global variable slot (globals start out uninitialised).
+slotValue :: SlotKey -> GlobalValue
+slotValue (SlotGlobal _)   = GInt 0
+slotValue (SlotLiteral sc) = structConstantToGlobalValue sc
 
-type BlockId = Int
+structConstantToGlobalValue :: StructConstant -> GlobalValue
+structConstantToGlobalValue sc = case sc of
+    SCAtom (ACInt i)      -> GInt i
+    SCAtom (ACChar c)     -> GInt (fromEnum c)
+    SCAtom (ACFloat d)    -> GFloat d
+    SCAtom (ACString _)   -> error "Emit: string literals are not supported in global data"
+    SCBlock (ConstrRegular t _) fields -> GBlock t (map structConstantToGlobalValue fields)
+    SCBlock (ConstrExtensible _ _) _   -> error "Emit: extensible tags are not supported"
 
-structConstantToValue :: StructConstant -> Value
-structConstantToValue sc = case sc of
-    SCAtom (ACInt i)     -> VInt i
-    SCAtom (ACChar c)    -> VInt (fromEnum c)
-    SCAtom (ACFloat _)   -> error "Float literals not supported in global data"
-    SCAtom (ACString _)  -> error "String literals not supported in global data"
-    SCBlock (ConstrRegular t _) fields -> VBlock t (map structConstantToValue fields)
-    SCBlock (ConstrExtensible _ _) _   -> error "Extensible tags not supported"
-
-collectBlocks :: Value -> (Map Value BlockId, [Value])
-collectBlocks root = snd $ runState (go root) (M.empty, [])
+-- | Initial values of every global slot, in slot order.  Slot 0 is reserved
+-- for the runtime and holds unit; slot n + 1 holds the n-th collected slot.
+serializeGlobals :: SlotMap -> BS.ByteString
+serializeGlobals slotMap = encodeGlobals (GInt 0 : map slotValue orderedSlotKeys)
   where
-    go v = case v of
-        VBlock _ fields -> do
-            (mp, order) <- get
-            if M.member v mp
-                then return ()
-                else do
-                    let bid = M.size mp
-                    put (M.insert v bid mp, v : order)
-                    mapM_ go fields
-        _ -> return ()
-
-computeOffsets :: Map Value BlockId -> [Value] -> Map BlockId Int
-computeOffsets blockMap blocks = snd $ foldl' f (0, M.empty) blocks
-  where
-    f (off, mp) v = case v of
-        VBlock _ fields ->
-            let Just bid = M.lookup v blockMap
-                sz = 1 + length fields
-            in (off + sz * 8, M.insert bid off mp)
-        _ -> (off, mp)
-
-generateWords :: Map Value BlockId -> Map BlockId Int -> [Value] -> [Word64]
-generateWords blockMap offsets blocks = concatMap genBlock blocks
-  where
-    genBlock v = case v of
-        VBlock tag fields ->
-            let Just _ = M.lookup v blockMap
-                header = (fromIntegral (length fields) :: Word64) `shiftL` 10
-                         .|. fromIntegral tag
-            in header : map genField fields
-        _ -> []
-    genField v = case v of
-        VInt i  -> fromIntegral ((i `shiftL` 1) .|. 1)
-        VAtom t -> fromIntegral ((t `shiftL` 2) .|. 2)
-        VBlock _ _ ->
-            let Just bid = M.lookup v blockMap
-                Just off = M.lookup bid offsets
-            in fromIntegral off
-
-serializeValue :: Value -> BS.ByteString
-serializeValue root = BSL.toStrict $ runPut $ do
-    putWord32be magic
-    putWord32be (fromIntegral whsize)
-    if whsize == 0
-        then putWord32be (fromIntegral rootWord)
-        else mapM_ putWord64le words
-  where
-    magic = 0x8495A6BC   -- Little_endian_64_magic_number
-    (blockMap, blockList) = collectBlocks root
-    offsets = computeOffsets blockMap blockList
-    words = generateWords blockMap offsets blockList
-    whsize = length words
-    rootWord = case root of
-        VInt i  -> fromIntegral ((i `shiftL` 1) .|. 1) :: Word64
-        VAtom t -> fromIntegral ((t `shiftL` 2) .|. 2)
-        VBlock _ _ ->
-            let Just bid = M.lookup root blockMap
-                Just off = M.lookup bid offsets
-            in fromIntegral off
-
--- Hardcoded global data serialization for a block with 1 field (Val_long 0)
-serializeGlobalData :: BS.ByteString
-serializeGlobalData = BS.pack
-    [ 0x84, 0x95, 0xa6, 0xbc, 0x00, 0x00, 0x00, 0x02
-    , 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    , 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    ]
+    orderedSlotKeys = map fst (sortOn snd (M.toList slotMap))
 
 -- ============================================================================
 -- Top-level emit
 -- ============================================================================
 
 emitZAM :: ZAMPhrase -> (BS.ByteString, BS.ByteString)
-emitZAM phr = (getCodeBytes finalState, dataBytes)
+emitZAM phr = (getCodeBytes finalState, serializeGlobals slotMap)
   where
     -- Match the order used in emitPhrase: for kphRec=False, functions come before init
     code = if kphRec phr then kphInit phr ++ kphFcts phr else kphFcts phr ++ kphInit phr
     slotMap = collectSlots code
-    -- For now, use hardcoded global data (block with 1 field = 0)
-    -- TODO: properly serialize literals and globals when needed
-    dataBytes = serializeGlobalData
     (_, finalState) = runState (runReaderT (emitPhraseWithStop phr) slotMap) emptyEmitState
 
 -- ============================================================================
 -- Write executable file
 -- ============================================================================
 
+-- | Write a @.byt@ file: code, global data and the ZAM trailer
+-- (see "RuntimeModel.Bytecode" for the layout).
 writeExecutable :: FilePath -> BS.ByteString -> BS.ByteString -> IO ()
-writeExecutable path code data_ = BS.writeFile path bytes
-  where
-    codeSize   = fromIntegral (BS.length code)   :: Word32
-    dataSize   = fromIntegral (BS.length data_)  :: Word32
-    symbolSize = 0 :: Word32
-    debugSize  = 0 :: Word32
-    magic      = 0x434c3037 :: Word32
-    trailer    = BSL.toStrict $ runPut $ do
-        putWord32be codeSize
-        putWord32be dataSize
-        putWord32be symbolSize
-        putWord32be debugSize
-        putWord32be magic
-    bytes = code <> data_ <> trailer
+writeExecutable path code data_ = BS.writeFile path (assembleBytecode code data_)

@@ -1,10 +1,6 @@
 # GitHub Linguist configuration
 # https://github.com/github-linguist/linguist/blob/master/docs/overrides.md
 
-# The C runtime is inherited from Caml Light 0.75 — mark as vendored
-# so it doesn't dominate the language statistics
-zam-runtime-c/** linguist-vendored
-
 # Reference Caml Light source is external
 ref/** linguist-vendored
 

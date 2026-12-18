@@ -4,6 +4,12 @@
 
 This document records the implementation and debugging of the ZAM (Zinc Abstract Machine) compiler, which translates a subset of ML (Caml Light) into bytecode for the original Caml Light 0.75 runtime.
 
+> **Note (current state of the project).** The C runtime (`runtime/`, later
+> `zam-runtime-c/`), the Rust runtime, the Agda extraction and the
+> differential-test harness described below have since been removed; the
+> Haskell runtime model is the only runtime (see `CHANGELOG.md`). References to
+> `runtime/camlrun`, `test-runtime/` and `ZAM_TRACE` are historical.
+
 ## Current Status (2026-04-03)
 
 | Feature | Status | Notes |
@@ -15,10 +21,10 @@ This document records the implementation and debugging of the ZAM (Zinc Abstract
 | Function application | ✅ Works | First arg in cache |
 | Parser/Lexer | ✅ Works | Full ML syntax |
 | C primitive calls | ✅ Works | 0-5 arguments supported |
-| Haskell Runtime Model | ✅ Works | Complete ZAM interpreter in Haskell |
-| Differential Testing | ✅ Works | Compare Haskell model vs C runtime traces |
+| Haskell Runtime Model | ✅ Works | Complete ZAM interpreter in Haskell; now the only runtime |
+| Differential Testing | 🗑️ Removed | Compared Haskell model vs C runtime traces (harness removed) |
 
-**Major Achievement:** Implemented a complete Haskell runtime model that can execute ZAM bytecode and verify it against the C runtime through differential testing. The factorial test now correctly produces 2640 (11 × 8 × 5 × 2 × 3) using step-3 recursion with base case returning 3.
+**Major Achievement:** Implemented a complete Haskell runtime model that executes ZAM bytecode and (historically) verified it against the C runtime through differential testing. The factorial test produced 2640 (11 × 8 × 5 × 2 × 3) with step-3 recursion and base case returning 3.
 
 ---
 
@@ -434,7 +440,10 @@ ZAM_TRACE=/tmp/trace.txt ./runtime/camlrun program.byt
 
 ---
 
-## File Structure
+## File Structure (historical)
+
+> The layout below predates the removal of the C runtime, the Rust runtime and
+> the Agda extraction. See `README.md` for the current tree.
 
 ```
 zam/
@@ -562,7 +571,7 @@ let taken = longVal accu > cmpInt
 
 **Trace Match Rate:** 100% for matching events (minor differences in non-deterministic pointer values)
 
-### Usage
+### Usage (historical — the harness and C runtime are removed)
 
 ```bash
 # Run differential test on a bytecode file

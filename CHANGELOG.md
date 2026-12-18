@@ -7,8 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`RuntimeModel.Bytecode`** — single definition of the `.byt` container
+  (`code ++ global data ++ trailer`), global value encoding/decoding and the
+  `loadBytecode`/`runBytecodeFile` entry points used by `zam` and the golden
+  tests.
+- **Golden test suite** (`zam-compiler/test/GoldenTests.hs`, cabal test suite
+  `golden-tests`) — compiles each `data/*.ml` example with the compiler library
+  and runs the assembled `.byt` bytes in-process with `RuntimeModel`, asserting
+  the final value (factorial, ifelse, arith, fun, power, gaussian, add).
+- **`zam-compiler` library stanza** — exposes `ZAM`, `Emit`, `Lexer` and
+  `Parser` so the tests drive the compiler in-process; the CLI entry point
+  moved to `app/Main.hs`.
+
+### Changed
+
+- **Package `zam-runtime-model` renamed to `zam-runtime`** — directory, cabal
+  file and package name; the library modules keep the `RuntimeModel.*` names.
+- **Bytecode trailer replaced**: the 20-byte Caml Light `CL07` trailer is gone;
+  the file now ends with a 12-byte big-endian trailer (code_size, data_size,
+  magic `0x5a414d31` "ZAM1"). Nothing external remains that reads CL07.
+- **Global/literal data is actually serialized**: `Emit.hs` no longer writes a
+  hardcoded single-field global block; it emits one initial value per global
+  slot (slot 0 reserved for unit), so `GETGLOBAL`/`SETGLOBAL` and non-inline
+  literals work end to end.
+- **`base` bound widened** (`^>=4.18.3.0 || ^>=4.19.2.0`) in both packages, so
+  plain `cabal build` / `cabal test` work with GHC 9.6.x and 9.8.x; docs no
+  longer require `--with-compiler=ghc-9.6.7 --offline`.
+
+### Removed
+
+- **C runtime** (`zam-runtime-c/`) — original Caml Light 0.75 interpreter; the
+  Haskell runtime is now the only runtime.
+- **Rust runtime** (`zam-runtime-rust/`, `Cargo.toml`, `Cargo.lock`) — removed
+  with the workspace root.
+- **Agda model and extracted runtime** (`agda/`, `RuntimeModel.Verified`,
+  `RuntimeModel.Common.*`) — removed, along with the `--agda` flag.
+- **Runtime selection flags** (`--runtime c|rust|haskell`) — `zam` now always
+  runs bytecode in-process with the Haskell runtime model.
+- **Differential-test harness** (`test-suite/DiffTest.hs`,
+  `DifferentialTest.hs`, `TraceCompare.hs`, `run-diff-test.sh`,
+  `run-differential-test.sh`, `benchmark.sh`, `perf-measure.sh`,
+  `test-stochastic.sh`) — all depended on the C runtime.
+- **Runtime-specific docs** — `docs/runtime.md`, `docs/runtime-rust.md`,
+  `docs/runtime-haskell-agda.md`, `docs/differential-test.md`,
+  `docs/two-runtimes-implementation.md`, `docs/using-verified-runtime.md`.
+
+### Changed
+
+- **`zam-compiler` no longer depends on `process`** — bytecode is executed
+  in-process instead of via `callProcess`.
+
 ### Fixed
 
+- **Multi-argument function application** — `Parser.parseApp` folded `f a b`
+  into nested single-argument applications, so each argument got its own
+  `PUSHMARK … APPLY` and the callee's second `GRAB` met the inner `MARK`,
+  crashing with `Env index … out of bounds` (e.g. `data/add.ml`). Applications
+  now compile to one `PUSHMARK` with the arguments pushed right-to-left and a
+  single `APPLY`; `data/add.ml` yields `I#7` and every `data/*.ml` runs to
+  completion.
 - **Haskell runtime CONSTBYTE/CONSTSHORT semantics** — Changed from re-encoding (`valLong`) to raw load (`Value`), aligning Haskell with Caml Light semantics. This fixes wrong results on all compiled `.byt` files (e.g., factorial went from I#2640 to correct I#120).
 - **Haskell runtime CUR offset calculation** — Fixed off-by-2 error in closure code address computation (`pc + offset` → `pc + offset - 2`). This fixes function application results (e.g., `fun.ml` went from I#1045 to correct I#11).
 - **Haskell hand-crafted test constants** — Rewrote `SimpleTests.hs` and `TestBranch.hs` to use Caml Light tagged integer encoding (`camlInt` helper with `n * 2 + 1`). Fixed `shortBytes` bug (`shiftL` → `shiftR`).
@@ -65,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This project is a compiler and runtime for a subset of ML targeting the ZINC Abstract Machine (ZAM), based on the Caml Light 0.75 implementation. It includes:
 
 - **Compiler** (`zam` executable) — Compiles `.ml` files to `.byt` bytecode
-- **Haskell Model** (`RuntimeModel`) — Reference interpreter for verification and differential testing
-- **C Runtime** (`runtime/camlrun`) — Original Caml Light interpreter (vintage, has stability issues)
-- **Rust Runtime** (`rzamrun`) — New implementation with memory safety and performance focus
+- **Haskell Runtime Model** (`RuntimeModel`) — The single interpreter, run in-process by `zam`
+
+Entries above referring to the C runtime, the Rust runtime and the Agda
+extraction describe work that has since been removed.

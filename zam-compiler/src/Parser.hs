@@ -3,7 +3,6 @@ module Parser (parse) where
 
 import Control.Applicative (Alternative(..))
 import Control.Monad (zipWithM, replicateM)
-import Data.List (foldl')
 import qualified Data.Map as M
 import Lexer
 import ZAM (Lambda(..), StructConstant(..), AtomicConstant(..), Primitive(..), PrimTest(..), QualifiedIdent(..))
@@ -202,7 +201,9 @@ chainl p op = do x <- p; rest x
 parseApp :: Parser Lambda
 parseApp = do
     atoms <- some parseAtom
-    return $ foldl' (\f arg -> LApply f [arg]) (head atoms) (tail atoms)
+    case tail atoms of
+        [] -> return (head atoms)
+        args -> return $ LApply (head atoms) args
 
 parseAtom :: Parser Lambda
 parseAtom = parseParen <|> parseCCallAtom <|> parseVar <|> parseConst

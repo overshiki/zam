@@ -1,9 +1,8 @@
--- | Bytecode trace tool — run with:
---   cabal exec -- runhaskell -izam-runtime-model/src tools/trace_bytecode.hs <file.byt>
---
--- Requires zam-runtime-model to be built first: cabal build zam-runtime-model
+-- | Bytecode trace tool — build and run with:
+--   ghc -izam-runtime/src -outputdir /tmp/zamtrace tools/trace_bytecode.hs -o /tmp/zamtrace/trace
+--   /tmp/zamtrace/trace <file.byt>
 {- cabal:
-build-depends: base, bytestring, zam-runtime-model
+build-depends: base, bytestring, zam-runtime
 -}
 {-# LANGUAGE OverloadedStrings #-}
 import RuntimeModel
@@ -21,5 +20,5 @@ main = do
             putStrLn $ "Code size: " ++ show (BS.length code) ++ " bytes"
             traceExecution defaultConfig { cfgTraceEnabled = True } code
         _ -> do
-            putStrLn "Usage: cabal exec -- runhaskell -izam-runtime-model/src tools/trace_bytecode.hs <bytecode.byt>"
+            putStrLn "Usage: trace <bytecode.byt>"
             exitFailure

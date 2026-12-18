@@ -1,6 +1,0 @@
-#!/bin/sh
-# Generate opnames.h from instruct.h
-sed -e '/\/\*/d' \
-    -e 's/enum /char * names_of_/' \
-    -e 's/{$$/[] = {/' \
-    -e 's/\([A-Z][A-Z_0-9]*\)/"\1"/g' "$@"

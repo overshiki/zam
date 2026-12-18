@@ -1,8 +1,15 @@
 # The Haskell ZAM Runtime Model: A Clean-Room Specification of the ZINC Abstract Machine
 
+> **Note (current state of the project).** The Haskell runtime is now the only
+> runtime in this repository. The C runtime, the Rust runtime, the Agda
+> extraction and the differential-test harness described below have been
+> removed (see `CHANGELOG.md`). Sections comparing the model with the C runtime
+> are kept as historical implementation notes; commands referring to those
+> tools no longer apply.
+
 ## Abstract
 
-This article presents the Haskell ZAM Runtime Model (`zam-runtime-model`)—a clean-room implementation of the ZINC Abstract Machine that serves as both an executable specification and a verification platform for ML bytecode. Unlike the production C runtime, which prioritizes performance through sophisticated memory management and hand-optimized register allocation, the Haskell model prioritizes clarity, correctness, and traceability. We examine how a pure functional language can elegantly model an abstract machine originally designed for imperative implementation, revealing the underlying semantic structure that the C runtime's optimizations sometimes obscure. The result is a ~2,500-line reference implementation that achieves 100% trace compatibility with the Caml Light runtime while providing comprehensive execution tracing for differential testing.
+This article presents the Haskell ZAM Runtime (`zam-runtime`)—a clean-room implementation of the ZINC Abstract Machine that serves as both an executable specification and a verification platform for ML bytecode. Unlike the original Caml Light C runtime, which prioritizes performance through sophisticated memory management and hand-optimized register allocation, the Haskell model prioritizes clarity, correctness, and traceability. We examine how a pure functional language can elegantly model an abstract machine originally designed for imperative implementation, revealing the underlying semantic structure that the C runtime's optimizations sometimes obscure. The result is a ~2,500-line implementation that was development-verified against the Caml Light runtime by trace comparison, and is now the project's only runtime.
 
 ---
 
@@ -524,30 +531,24 @@ The code address is stored as a tagged integer (matching the C convention), and 
 
 ---
 
-## 8. Differential Testing: The Model's Primary Purpose
+## 8. Differential Testing (historical)
+
+> The differential-test harness (`test-suite/DifferentialTest.hs`) and the C
+> runtime it compared against have been removed. This section records how the
+> model was used during development.
 
 ### 8.1 Trace Comparison
 
-The Haskell model exists primarily to verify the compiler through differential testing. The process:
+When both runtimes existed, the compiler was verified by differential testing:
 
 1. Compile an ML program to bytecode
 2. Run through Haskell model → capture trace A
-3. Run through C runtime → capture trace B  
+3. Run through C runtime → capture trace B
 4. Compare traces for equivalence
-
-From `test-suite/DifferentialTest.hs`:
-
-```haskell
-compareTraces :: [TraceEvent] -> [TraceEvent] -> [Mismatch]
-compareTraces [] [] = []
-compareTraces (a:as) (b:bs) 
-    | eventsEquivalent a b = compareTraces as bs
-    | otherwise = Mismatch a b : compareTraces as bs
-```
 
 ### 8.2 Bugs Found Through Differential Testing
 
-The model has been instrumental in identifying several subtle bugs:
+The model was instrumental in identifying several subtle bugs:
 
 | Bug | Symptom | Root Cause |
 |-----|---------|------------|
@@ -564,7 +565,7 @@ Each bug was found by comparing execution traces, then analyzing the semantic mi
 
 ---
 
-## 9. Comparison: Haskell Model vs. C Runtime
+## 9. Comparison: Haskell Model vs. C Runtime (historical)
 
 | Aspect | Haskell Model | C Runtime |
 |--------|---------------|-----------|
@@ -578,18 +579,11 @@ Each bug was found by comparing execution traces, then analyzing the semantic mi
 | **Reliability** | 100% (no crashes) | ~74% (segfaults on recursion) |
 | **Verification** | Complete trace capture | Minimal observability |
 
-### 9.1 When to Use Which
+### 9.1 When to Use Which (historical)
 
-**Use the Haskell model when:**
-- Debugging compiler output
-- Verifying bytecode semantics
-- Teaching the ZAM
-- Prototyping new instructions
-
-**Use the C runtime when:**
-- Running production code
-- Measuring performance
-- Deploying to resource-constrained environments
+Only the Haskell model remains; the C runtime has been removed. The model is
+used for debugging compiler output, checking bytecode semantics, teaching the
+ZAM and prototyping new instructions.
 
 ---
 
@@ -692,13 +686,15 @@ stepExample = do
 
 ## 12. Future Directions
 
-### 12.1 Garbage Collection Verification
+### 12.1 Garbage Collection
 
-The current model maintains GC colors but doesn't collect. A future extension could implement the Caml Light GC algorithm and verify it against the C runtime's behavior.
+The current model maintains GC colors but doesn't collect. A future extension could implement the Caml Light GC algorithm in the model.
 
-### 12.2 Agda Extraction
+### 12.2 Agda Extraction (removed)
 
-The `agda/` directory contains a verified runtime implementation extracted from Agda proofs. The goal is to replace the handwritten interpreter with a mechanically verified one while maintaining the same API.
+The `agda/` directory and the Agda-extracted runtime were removed; it covered
+only a small subset of opcodes and had unfinished proofs. The handwritten
+interpreter is the single implementation.
 
 ### 12.3 Property-Based Testing
 
@@ -713,12 +709,12 @@ With the pure Haskell model, QuickCheck can generate random bytecode sequences a
 
 The Haskell ZAM Runtime Model demonstrates that complex runtime systems can be specified clearly and executed faithfully in a high-level functional language. While it sacrifices the performance optimizations that make the C runtime production-ready, it gains in clarity, verifiability, and debuggability.
 
-The model has proven its value through differential testing, catching subtle semantic bugs that would be nearly impossible to find through manual code review. It serves as:
+The model has proven its value in development, catching subtle semantic bugs that would have been nearly impossible to find through manual code review. It serves as:
 
 1. **Executable documentation**: The code is the specification
-2. **Verification platform**: Differential testing against the C runtime
+2. **The runtime**: `zam` executes compiled bytecode with it in-process
 3. **Educational tool**: Learn the ZAM without wading through C macros
-4. **Prototype platform**: Test new instructions before C implementation
+4. **Prototype platform**: Test new instructions and language features
 
 The ~100× performance gap between Haskell and C models is the price of these benefits—a trade-off well worth making for a reference implementation.
 
@@ -728,5 +724,5 @@ The ~100× performance gap between Haskell and C models is the price of these be
 
 1. Xavier Leroy, "The ZINC experiment: An economical implementation of the ML language," INRIA Technical Report 117, 1990.
 2. Caml Light 0.75 source code, INRIA Rocquencourt.
-3. `zam-runtime-model` Haskell source code, ZAM Project.
+3. `zam-runtime` Haskell source code, ZAM Project.
 4. "Differential Testing for Verification of Compiler Correctness" (project methodology).

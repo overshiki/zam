@@ -28,29 +28,6 @@ cabal.project.freeze
 ghc.version
 
 # ============================================================================
-# C (zam-runtime-c/)
-# ============================================================================
-
-# Build outputs
-zam-runtime-c/camlrun
-zam-runtime-c/camlrund
-zam-runtime-c/*.o
-zam-runtime-c/*.a
-
-# Generated files
-zam-runtime-c/primitives
-zam-runtime-c/prims.c
-zam-runtime-c/opnames.h
-zam-runtime-c/jumptbl.h
-
-# ============================================================================
-# Rust (cargo build --workspace)
-# ============================================================================
-
-# Workspace target directory
-target/
-
-# ============================================================================
 # Generated files
 # ============================================================================
 
@@ -96,4 +73,4 @@ Thumbs.db
 
 research
 docs/.obsidian
-agda/_build
+.caml-agent/
