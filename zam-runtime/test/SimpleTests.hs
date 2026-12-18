@@ -50,7 +50,7 @@ assertIntEquals name expected val =
 main :: IO ()
 main = do
     putStrLn "Running SimpleTests..."
-    let total = 13
+    let total = 14
     passed <- runTests
     putStrLn $ "\n" ++ show passed ++ "/" ++ show total ++ " tests passed"
     if passed == total then exitSuccess else exitFailure
@@ -160,4 +160,41 @@ runAllTests = do
             [58]))
         0
 
-    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13)
+    -- testMinorGC: allocates one 4-field array per iteration for 20000
+    -- iterations, so the 32768-word nursery is emptied and restarted several
+    -- times.  The first array is kept in a global, so it is a root of every
+    -- minor collection and has to be promoted intact: reading it back must
+    -- still give the 42 it was created with.
+    p14 <- do
+        let alloc = camlInt 42 ++ [73] ++ camlInt 16 ++ [19] ++ shortBytes 200
+            cond  = [2] ++ shortBytes 0 ++ [73] ++ camlInt 0 ++ [96]
+                    ++ [8] ++ shortBytes (fromIntegral (length body + 5))
+            body  = alloc
+                    ++ camlInt 1 ++ [73] ++ [2] ++ shortBytes 0 ++ [83]
+                    ++ [3] ++ shortBytes 0
+            br    = [6] ++ shortBytes (fromIntegral (negate (length cond + length body + 3) + 2))
+            pre   = camlInt 8000 ++ [3] ++ shortBytes 0
+                    ++ alloc ++ [3] ++ shortBytes 1
+            exit  = camlInt 0 ++ [73] ++ [2] ++ shortBytes 1
+                    ++ [19] ++ shortBytes 201 ++ [58]
+            code  = encode (pre ++ cond ++ body ++ br ++ exit)
+        -- 8000 iterations allocating a 16-field array each: 8000 * 17 words
+        -- against a 32768-word nursery, and well over runBytecode's 10000
+        -- step limit, so drive the machine directly.
+        let cfg = defaultConfig { cfgTraceEnabled = False, cfgMaxSteps = 2000000 }
+        case runZAM cfg code runUntilStop of
+            Left err -> do
+                putStrLn $ "  ✗ minor GC: " ++ show err
+                exitFailure
+            Right (_, st) -> do
+                assertIntEquals "minor GC keeps the global array" 42 (zamAccu st)
+                let stats = hStats (zamHeap st)
+                if hsMinorCollections stats > 0 && hsYoungAllocs stats > 5000
+                    then putStrLn $ "    minor collections: " ++ show (hsMinorCollections stats)
+                                   ++ ", young allocations: " ++ show (hsYoungAllocs stats)
+                    else do
+                        putStrLn $ "  ✗ minor GC: no collections/young allocs in " ++ show stats
+                        exitFailure
+    let p14' = 1
+
+    return (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14')

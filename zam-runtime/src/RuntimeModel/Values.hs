@@ -20,6 +20,7 @@ module RuntimeModel.Values (
     
     -- * Address type
     Addr(..), CodeAddr,
+    addrValue, blockAddr,
     
     -- * Decoded values
     DecodedValue(..), decodeValue,
@@ -28,7 +29,7 @@ module RuntimeModel.Values (
     floatTag, encodeFloatVal, decodeFloatVal,
     
     -- * Constants
-    closureTag, closureWosize, markValue
+    closureTag, closureWosize, markValue, noScanTag
 ) where
 
 import Data.Word (Word8, Word64)
@@ -169,3 +170,21 @@ closureTag = 251
 -- | Closure size in words (2: code pointer + environment)
 closureWosize :: Int
 closureWosize = 2
+
+-- | Lowest tag of a block the collector must not scan (@No_scan_tag@ in
+-- mlvalues.h): abstract 252, string 253, double 254, final 255.  Blocks with a
+-- smaller tag are tuples, records, arrays and closures, whose fields are
+-- values; blocks at or above this tag hold arbitrary words and are copied
+-- verbatim by the minor collector.
+noScanTag :: Tag
+noScanTag = 252
+
+-- | The value that points at a block whose header lives at the given address
+-- (@Val_hp@ in mlvalues.h, @addr * 2@).
+addrValue :: Addr -> Value
+addrValue (Addr a) = Value (fromIntegral a `shiftL` 1)
+
+-- | The address a block value points at, inverse of 'addrValue'.  Only
+-- meaningful for values that are blocks ('isBlock').
+blockAddr :: Value -> Addr
+blockAddr (Value v) = Addr (fromIntegral (v `shiftR` 1))

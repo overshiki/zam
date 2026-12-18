@@ -45,6 +45,13 @@ module RuntimeModel.Interpreter (
     execGetGlobal,
     execSetGlobal,
     
+    -- * Heap allocation and minor collection
+    allocBlock,
+    allocClosure,
+    storeField,
+    gcMinor,
+    zamRoots,
+    
     -- * Helpers
     advancePC,
     readByte,
@@ -69,6 +76,7 @@ import qualified RuntimeModel.Bytecode as BC
 import Data.Word (Word8, Word16)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.Int (Int16)
+import Data.Traversable (mapAccumL)
 
 import RuntimeModel.Values hiding (decodeFloatVal, encodeFloatVal)
 import qualified RuntimeModel.Values as V
@@ -364,6 +372,120 @@ setCacheValue n val = do
     updateAt i x xs = take i xs ++ [x] ++ drop (i + 1) xs
 
 -- ============================================================================
+-- Heap allocation and minor collection
+-- ============================================================================
+
+-- | Allocate a block of @size@ fields with the given tag.
+--
+-- Small blocks are bump-allocated in the nursery (@Alloc_small@ in memory.h).
+-- When the nursery has no room, a minor collection empties it first and the
+-- allocation is retried; a block larger than @Max_young_wosize@, or one that
+-- still does not fit after a collection, goes straight into the old generation
+-- (@alloc_shr@).
+allocBlock :: Int -> Tag -> [Value] -> ZAM Value
+allocBlock size tag fields
+    | size > maxYoungWosize = allocOld
+    | otherwise = do
+        heap <- gets zamHeap
+        if youngRoom heap size
+            then allocYoung
+            else do
+                modify gcMinor
+                heap' <- gets zamHeap
+                if youngRoom heap' size then allocYoung else allocOld
+  where
+    allocYoung = do
+        heap <- gets zamHeap
+        let (addr, heap') = heapAllocSmall heap size tag fields
+        modify $ \s -> s { zamHeap = heap' }
+        return (addrValue addr)
+    allocOld = do
+        heap <- gets zamHeap
+        let (addr, heap') = heapAlloc heap size tag fields
+        modify $ \s -> s { zamHeap = heap' }
+        return (addrValue addr)
+
+-- | Allocate a closure: field 0 is the code pointer, field 1 onwards the
+-- environment (@Alloc_small(accu, Closure_wosize, Closure_tag)@ in interp.c).
+allocClosure :: CodeAddr -> [Value] -> ZAM Value
+allocClosure targetAddr env =
+    allocBlock (1 + length env) closureTag (valLong targetAddr : env)
+
+-- | Store a value into a field of a heap block: the remembered-set half of
+-- Caml Light's @Modify@ (memory.h).  When the block is in the old generation
+-- and the value is in the nursery while the old value was not, the field is
+-- recorded in the ref table, so the next minor collection oldifies it.  The
+-- marking half of the barrier (@darken@) belongs to the major collector.
+storeField :: Addr -> Int -> Value -> ZAM ()
+storeField addr idx val = do
+    heap <- gets zamHeap
+    let old = maybe val id (heapLookupField heap addr idx)
+        remember = isInHeap heap addr
+                   && isBlock val && isYoung heap (blockAddr val)
+                   && not (isBlock old && isYoung heap (blockAddr old))
+        heap1 = heapStoreField heap addr idx val
+        heap2 = if remember then heapRemember heap1 addr idx else heap1
+    modify $ \s -> s { zamHeap = heap2 }
+
+-- | The roots of the heap in a ZAM state (Caml Light's @local_roots@ in
+-- roots.c): the accumulator, the argument stack with its MARK sentinels, the
+-- environment saved in every return and trap frame, the current environment
+-- and the globals.
+zamRoots :: ZAMState -> [Value]
+zamRoots s =
+    zamAccu s
+    : filter (/= markValue) (stackToList (zamAsp s))
+    ++ concatMap frameEnv (stackToList (zamRsp s))
+    ++ zamEnv s
+    ++ zamGlobals s
+  where
+    frameEnv (FReturn rf) = rfEnv rf
+    frameEnv (FTrap tf)   = tfEnv tf
+
+-- | A minor collection over the ZAM roots (@minor_collection@ in minor_gc.c):
+-- promote the roots out of the nursery, re-scan the remembered set (the ref
+-- table), then restart the nursery.
+--
+-- The roots are registers and stacks rather than one list, so each is promoted
+-- in place instead of going through 'minorCollection'.
+gcMinor :: ZAMState -> ZAMState
+gcMinor s = s {
+    zamAccu = accu',
+    zamAsp = asp',
+    zamRsp = rsp',
+    zamEnv = env',
+    zamGlobals = globals',
+    zamHeap = heap'
+}
+  where
+    heap0 = zamHeap s
+    (heap1, accu') = oldifyOne heap0 (zamAccu s)
+    (heap2, asp') = oldifyArgStack heap1 (zamAsp s)
+    (heap3, rsp') = oldifyRetStack heap2 (zamRsp s)
+    (heap4, env') = oldifyMany heap3 (zamEnv s)
+    (heap5, globals') = oldifyMany heap4 (zamGlobals s)
+    heap' = resetNursery (oldifyRefTable heap5)
+
+    oldifyOne heap v = let (v', heap') = oldify heap v in (heap', v')
+
+    -- MARK is a sentinel on the argument stack, not a heap value.
+    oldifyArgStack heap asp =
+        let step h v = if v == markValue then (h, v) else oldifyOne h v
+            (heap', contents) = mapAccumL step heap (sContents asp)
+        in (heap', asp { sContents = contents })
+
+    oldifyRetStack heap rsp =
+        let step h frame = case frame of
+                FReturn rf ->
+                    let (h', env) = oldifyMany h (rfEnv rf)
+                    in (h', FReturn rf { rfEnv = env })
+                FTrap tf ->
+                    let (h', env) = oldifyMany h (tfEnv tf)
+                    in (h', FTrap tf { tfEnv = env })
+            (heap', frames) = mapAccumL step heap (sContents rsp)
+        in (heap', rsp { sContents = frames })
+
+-- ============================================================================
 -- Instruction Implementations
 -- ============================================================================
 
@@ -630,7 +752,6 @@ execClosure = do
     offset <- readShort
     pc <- gets zamPc  -- Get PC after reading offset
     env <- gets zamEnv
-    heap <- gets zamHeap
     cacheSize <- gets zamCacheSize
     
     let targetAddr = fromIntegral pc + fromIntegral offset - 2
@@ -638,12 +759,11 @@ execClosure = do
     -- Get cached values from environment (first 'cacheSize' elements)
     let (cacheValues, restEnv) = splitAt cacheSize env
     
-    -- Allocate closure in heap (like CUR does)
-    let (closureVal, heap') = makeClosure heap targetAddr (cacheValues ++ restEnv)
+    -- Allocate closure in the nursery (like CUR does)
+    closureVal <- allocClosure targetAddr (cacheValues ++ restEnv)
     
     modify $ \s -> s { 
         zamAccu = closureVal,
-        zamHeap = heap',
         zamClosures = (targetAddr, cacheValues ++ restEnv) : zamClosures s
     }
     traceEvent $ TEClosure targetAddr
@@ -891,30 +1011,32 @@ execLetRec1 = do
     offset <- readShort
     pc <- gets zamPc  -- PC after reading offset
     env <- gets zamEnv
-    heap <- gets zamHeap
     cacheSize <- gets zamCacheSize
     
     let targetAddr = fromIntegral pc + fromIntegral offset
     
     -- Get the first 'cacheSize' elements from env (these are the cached values)
     let (cacheValues, restEnv) = splitAt cacheSize env
+        env0 = cacheValues ++ restEnv
     
-    -- Step 1: Allocate closure in heap with placeholder environment
-    -- The closure will be updated with the recursive environment afterwards
-    let (closureVal, heap1) = makeClosure heap targetAddr (cacheValues ++ restEnv)
+    -- Step 1: Allocate the closure in the nursery, sized for the recursive
+    -- environment, with a placeholder in the slot that will hold the closure
+    -- itself (Field(accu, 0) = Field(accu, 1) = Atom(0) in C).
+    closureVal <- allocBlock (2 + length env0) closureTag
+                    (valLong targetAddr : valLong 0 : env0)
     
-    -- Step 2: Create the recursive environment (closure :: cacheValues ++ restEnv)
-    let recursiveEnv = closureVal : cacheValues ++ restEnv
+    -- Step 2: The recursive environment (closure :: cacheValues ++ restEnv).
+    let recursiveEnv = closureVal : env0
+        closureAddr = blockAddr closureVal
     
-    -- Step 3: Update the closure's environment in the heap to include itself
-    -- This is what Modify(&Env_val(accu), env) does in C
-    let closureAddr = Addr (fromIntegral (unValue closureVal `div` 2))
-    let heap2 = heapStoreClosureEnv heap1 closureAddr recursiveEnv
+    -- Step 3: Store the closure into its own environment slot
+    -- (Modify(&Env_val(accu), env) in C).  The block is young, so the write
+    -- barrier records nothing.
+    storeField closureAddr 1 closureVal
     
     -- Step 4: Update state with the closure and recursive environment
     modify $ \s -> s {
         zamAccu = closureVal,
-        zamHeap = heap2,
         zamEnv = recursiveEnv,
         zamCacheSize = cacheSize + 1,
         zamClosures = (targetAddr, recursiveEnv) : zamClosures s
@@ -1202,16 +1324,14 @@ cPrimTable =
           (sizeVal:initVal:_) -> do
               let n = longVal sizeVal
               let fields = replicate n initVal
-              let header = Header n White 254  -- TAG_ARRAY
-              heap <- gets zamHeap
-              let (addr, heap') = heapAlloc heap n 254 fields
-              modify $ \s -> s { zamHeap = heap' }
-              return $ Value (fromIntegral (unAddr addr) * 2)
+              -- Arrays are tag-0 blocks: their fields are pointer values and
+              -- the collector scans them.
+              allocBlock n 0 fields
           _ -> return $ valLong 0)
     -- array_get: arr, index -> element
     , (201, \args -> case args of
           (arrVal:idxVal:_) -> do
-              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              let addr = blockAddr arrVal
               let idx = longVal idxVal
               heap <- gets zamHeap
               case heapLookup heap addr of
@@ -1222,20 +1342,19 @@ cPrimTable =
     -- array_set: arr, index, value -> unit
     , (202, \args -> case args of
           (arrVal:idxVal:val:_) -> do
-              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              let addr = blockAddr arrVal
               let idx = longVal idxVal
               heap <- gets zamHeap
               case heapLookup heap addr of
-                  Just (Block hdr fields) | idx >= 0 && idx < length fields ->
-                      let fields' = take idx fields ++ [val] ++ drop (idx+1) fields
-                          heap' = heapStore heap addr (Block hdr fields')
-                      in modify (\s -> s { zamHeap = heap' }) >> return (valLong 0)
+                  Just (Block _ fields) | idx >= 0 && idx < length fields -> do
+                      storeField addr idx val
+                      return $ valLong 0
                   _ -> return $ valLong 0
           _ -> return $ valLong 0)
     -- array_length: arr -> length
     , (203, \args -> case args of
           (arrVal:_) -> do
-              let addr = Addr (fromIntegral (unValue arrVal `shiftR` 1))
+              let addr = blockAddr arrVal
               heap <- gets zamHeap
               case heapLookup heap addr of
                   Just (Block (Header n _ _) _) -> return $ valLong n
